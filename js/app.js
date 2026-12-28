@@ -1,5 +1,5 @@
-import { cellOf } from './register.js?v=db6a6757';
-import { installZoomPop } from './zoom-pop.js?v=db6a6757';
+import { cellOf } from './register.js?v=72d51f80';
+import { installZoomPop } from './zoom-pop.js?v=72d51f80';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -8,7 +8,7 @@ const FONT = 'Arial, Helvetica, sans-serif';
 // ---- ワーカー ----
 class Remote {
   constructor() {
-    this.w = new Worker(new URL('./worker.js?v=db6a6757', import.meta.url), { type: 'module' });
+    this.w = new Worker(new URL('./worker.js?v=72d51f80', import.meta.url), { type: 'module' });
     this.calls = new Map();
     this.id = 0;
     this.w.onmessage = async ({ data: m }) => {
@@ -158,7 +158,7 @@ async function loadGroup(g) {
     if (my !== token) return;
     for (const t of tiles) t.gray = null;
     const white = t0.bits === 8 ? 255 : win[1] < 4096 ? 4095 : 65535;
-    S = { tiles, W: t0.width, H: t0.height, ch: t0.channels, bits: t0.bits, win, white, name: g.dir.split('/').pop() || 'image', stagePos, cands: [], pos: null, manual: [], pairs: [], full: new Map(), umpp: t0.umpp };
+    S = { tiles, W: t0.width, H: t0.height, ch: t0.channels, bits: t0.bits, win, white, name: g.dir.split('/').pop() || 'image', stagePos, cands: [], pos: null, manual: [], pairs: [], full: new Map(), bpp: new Map(), umpp: t0.umpp };
     $('nudge').checked = false; $('nudgeHelp').hidden = true;
     $('info').textContent = `${tiles.length}枚、1枚 ${sigOf(t0)}（${t0.name} 〜 ${tiles[tiles.length - 1].name}）`;
     $('umpp').value = t0.umpp ? Number(t0.umpp.toPrecision(6)) : '';
@@ -320,9 +320,32 @@ function layoutBar() {
       S.out = { x: x0, y: y0, w: Math.max(B.x + B.w, x + w + pad) - x0, h: Math.max(B.y + B.h, y + h + pad) - y0 };
     }
   }
-  const bytes = S.out.w * S.out.h * S.ch * (S.bits / 8);
-  const vol = bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
-  $('size').textContent = `${fmt(S.out.w)} × ${fmt(S.out.h)} 画素。縮小せず、元の画像と同じ細かさで保存します。${$('format').value === 'tiff' ? `容量は約${vol}。` : ''}`;
+  showSize();
+}
+
+// ---- 保存の設定と容量の目安 ----
+function saveOptions() {
+  const [format, q] = $('format').value.split('-');
+  return { format, quality: Number(q) || 0, shrink: Number($('shrink').value) };
+}
+const volume = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e7 ? `${Math.round(b / 1e6)} MB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
+
+function showSize() {
+  const st = S, o = saveOptions(), w = Math.ceil(st.out.w / o.shrink), h = Math.ceil(st.out.h / o.shrink);
+  const key = $('format').value + o.shrink, bpp = o.format === 'tiff' ? st.ch * (st.bits / 8) : st.bpp.get(key);
+  const vol = bpp == null ? '容量を計算中です。' : bpp === 0 ? '' : `容量は約${volume(bpp * w * h)}。`;
+  const notes = [];
+  if (o.shrink === 1 && o.format !== 'jpeg') notes.push('元の画像と同じ細かさ・同じ画質で保存します。');
+  if (o.shrink > 1) notes.push(`${o.shrink}×${o.shrink}画素を平均して1画素にします。細かい構造は失われます。スケールバーと縮尺の記録も合わせて直します。`);
+  if (o.format === 'jpeg') notes.push('JPEGは画質が少し落ち、元には戻せません。');
+  if (o.format === 'jpeg' && st.bits === 16) notes.push('明るさは画面表示と同じ範囲の8bitに直すため、輝度の測定には使えません。');
+  if (o.format === 'jpeg' && Math.max(w, h) > 65535) notes.push('JPEGの上限（縦横65,535画素）を超えているので、このままでは保存できません。');
+  $('size').textContent = `${fmt(w)} × ${fmt(h)} 画素。${vol}${notes.join('')}`;
+  if (bpp !== undefined || saving) return;
+  // 5枚を実際に圧縮して見積もる。結果は設定ごとに覚えておく（null は計算中、0 は見積もれなかった）
+  st.bpp.set(key, null);
+  const n = st.tiles.length, files = [...new Set([0.1, 0.3, 0.5, 0.7, 0.9].map((q) => Math.floor(q * n)))].map((i) => st.tiles[i].file);
+  pool[pool.length - 1].call('estimate', { files, ...o, win: st.win }).catch(() => 0).then((v) => { st.bpp.set(key, v); if (S === st) showSize(); });
 }
 
 function paintBar(c, b, ox, oy) {
@@ -337,9 +360,11 @@ $('umpp').onchange = () => {
   $('umppSrc').textContent = !S.umpp ? '数値を入れるとスケールバーを付けられます。' : S.umpp === S.tiles[0].umpp ? `${S.tiles[0].umppSource}から読み取りました。` : '入力した値を使います。';
   refresh();
 };
-for (const id of ['barOn', 'len', 'font', 'thick', 'unit', 'color', 'place', 'bg', 'format']) {
+for (const id of ['barOn', 'len', 'font', 'thick', 'unit', 'color', 'place', 'bg']) {
   $(id).addEventListener('input', () => { $('barBox').hidden = !$('barOn').checked; refresh(); });
 }
+
+for (const id of ['format', 'shrink']) $(id).addEventListener('input', showSize);
 
 // ---- 表示 ----
 const cv = $('view'), cx = cv.getContext('2d');
@@ -540,8 +565,8 @@ function barMask(b) {
 }
 
 $('save').onclick = async () => {
-  const st = S, format = $('format').value, ext = format === 'tiff' ? '.tif' : '.png', mime = `image/${format}`;
-  const name = `${st.name}_stitched${ext}`;
+  const st = S, { format, quality, shrink } = saveOptions(), ext = { tiff: '.tif', png: '.png', jpeg: '.jpg' }[format], mime = `image/${format}`;
+  const name = `${st.name}_stitched${shrink > 1 ? `_1-${shrink}` : ''}${ext}`;
   let sink = null, parts = [];
   if (window.showSaveFilePicker) {
     try {
@@ -560,7 +585,7 @@ $('save').onclick = async () => {
   try {
     const job = {
       size: { w: st.W, h: st.H }, pos: st.p, channels: st.ch, bits: st.bits, out: st.out, band: num('band'),
-      bg: $('bg').value === 'white' ? st.white : 0, white: st.white, umpp: st.umpp, overlay: st.bar && barMask(st.bar),
+      bg: $('bg').value === 'white' ? st.white : 0, white: st.white, umpp: st.umpp, win: st.win, shrink, quality, overlay: st.bar && barMask(st.bar),
     };
     await w.call('save', { files: st.tiles.map((t) => t.file), format, job }, {
       onProgress: (p) => busy(`保存しています ${Math.round(p * 100)}%`, p),

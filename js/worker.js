@@ -1,6 +1,6 @@
-import { decodeTiff, readTiffMeta } from './tiff.js?v=db6a6757';
-import { Registrar, toGray } from './register.js?v=db6a6757';
-import { composeStrips, encode } from './compose.js?v=db6a6757';
+import { decodeTiff, readTiffMeta } from './tiff.js?v=72d51f80';
+import { Registrar, toGray } from './register.js?v=72d51f80';
+import { composeStrips, encode, reduceStrips } from './compose.js?v=72d51f80';
 
 let reg = null;
 const acks = new Map();
@@ -46,6 +46,15 @@ function toBitmap(w, h, ch, data, [lo, hi]) {
   return createImageBitmap(im);
 }
 
+// 選んだ形式・縮小に合わせて、書き出す行と画像の情報を作る。JPEG は 8bit なので、16bit の画像は表示と同じ明るさの範囲に直す
+function output(strips, w, h, { channels, bits, win, umpp }, format, f, quality) {
+  const tone = format === 'jpeg' && bits === 16 ? win : null;
+  return {
+    info: { w: Math.ceil(w / f), h: Math.ceil(h / f), channels, bits: tone ? 8 : bits, umpp: umpp && umpp * f, quality },
+    strips: reduceStrips(strips, { w, channels, bits, f, win: tone }),
+  };
+}
+
 // 各処理は [結果, 所有権ごと渡すバッファ] を返す
 const handlers = {
   async load({ file }) {
@@ -80,6 +89,17 @@ const handlers = {
     }
     return [{ ...reg.align(cells, steps, prog), score }, []];
   },
+  // 何枚かを実際に圧縮して、保存後の1画素あたりのバイト数を見積もる
+  async estimate({ files, format, shrink: f, quality, win }) {
+    let bytes = 0, px = 0;
+    for (const file of files) {
+      const im = await decode(file);
+      const { info, strips } = output((async function* () { yield im.data; })(), im.width, im.height, { channels: im.channels, bits: im.bits, win, umpp: null }, format, f, quality);
+      await encode(format, info, strips, async (u) => { bytes += u.length; });
+      px += info.w * info.h;
+    }
+    return [bytes / px, []];
+  },
   async save({ files, format, job }, prog, id) {
     const send = (chunk) => new Promise((ok, ng) => {
       const k = ++ackId;
@@ -100,8 +120,8 @@ const handlers = {
       parts = []; size = 0;
       await send(u);
     };
-    const info = { w: job.out.w, h: job.out.h, channels: job.channels, bits: job.bits, umpp: job.umpp };
-    await encode(format, info, counted, async (u) => { parts.push(u); size += u.length; if (size > 8e6) await flush(); });
+    const { info, strips: small } = output(counted, job.out.w, job.out.h, job, format, job.shrink, job.quality);
+    await encode(format, info, small, async (u) => { parts.push(u); size += u.length; if (size > 8e6) await flush(); });
     await flush();
     return [true, []];
   },

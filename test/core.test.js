@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeTiff, readTiffMeta } from '../js/tiff.js';
 import { Registrar, cellOf, neighbours, toGray } from '../js/register.js';
-import { composeStrips, encode, tiffHeader } from '../js/compose.js';
+import { composeStrips, encode, reduceStrips, tiffHeader } from '../js/compose.js';
 
 // 再現性のある乱数で作った模様から、重なりのある画像を切り出す
 function scene(w, h) {
@@ -60,3 +60,24 @@ test('BigTIFF のヘッダを読み戻せる', async () => {
 });
 
 test('隣接関係', () => { assert.equal(neighbours(Array.from({ length: 90 }, (_, i) => cellOf(i, 10, 9, { snake: true }))).length, 161); });
+
+test('縮小は f×f の平均になり、端数も残る', async () => {
+  const src = Uint8Array.from({ length: 5 * 5 }, (_, i) => i * 10);
+  const got = [];
+  for await (const s of reduceStrips((async function* () { yield src.subarray(0, 15); yield src.subarray(15); })(), { w: 5, channels: 1, bits: 8, f: 2 })) got.push(...s);
+  assert.deepEqual(got, [30, 50, 65, 130, 150, 165, 205, 225, 240]);
+});
+
+test('16bit を JPEG 用の 8bit に直す', async () => {
+  const got = [];
+  for await (const s of reduceStrips((async function* () { yield Uint16Array.of(100, 600, 1100, 5000); })(), { w: 4, channels: 1, bits: 16, f: 1, win: [100, 1100] })) got.push(...s);
+  assert.deepEqual(got, [0, 128, 255, 255]);
+});
+
+test('JPEG の大きさと上限', async () => {
+  const b = new Uint8Array(await collect('jpeg', { w: 33, h: 17, channels: 3, bits: 8, umpp: 0.755, quality: 80 }, (async function* () { yield new Uint8Array(33 * 17 * 3).fill(200); })()));
+  const i = b.findIndex((v, k) => v === 0xff && b[k + 1] === 0xc0);
+  assert.deepEqual([(b[i + 5] << 8) | b[i + 6], (b[i + 7] << 8) | b[i + 8]], [17, 33]);
+  assert.deepEqual([...b.slice(-2)], [0xff, 0xd9]);
+  await assert.rejects(encode('jpeg', { w: 70000, h: 1, channels: 1, quality: 80 }, [], async () => {}), /65,535/);
+});

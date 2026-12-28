@@ -1,4 +1,5 @@
-// 原寸での合成と書き出し。拡大縮小は行わず、1画素を1画素として写す。
+// 原寸での合成と書き出し。合成は1画素を1画素として写す。縮小と JPEG は、保存時に選んだときだけ使う。
+import { encodeJpeg } from './jpeg.js?v=72d51f80';
 
 /**
  * 上から帯状に合成して渡す（全体を一度にメモリへ載せない）。
@@ -133,8 +134,35 @@ function chunk(type, data) {
 
 const bytes = (a) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
 
+/**
+ * 縦横を 1/f に縮める（f×f 画素の平均）。win を渡すと、その明るさの範囲を 0〜255 に直して 8bit にする。
+ * 右端・下端の端数は、残っている画素だけで平均する
+ */
+export async function* reduceStrips(strips, { w, channels: ch, bits, f = 1, win = null }) {
+  if (f === 1 && !win) { yield* strips; return; }
+  const W = Math.ceil(w / f), Arr = bits === 16 && !win ? Uint16Array : Uint8Array;
+  const lo = win ? win[0] : 0, k = win ? 255 / (win[1] - win[0] || 1) : 1, top = win ? 255 : 65535;
+  const acc = new Float64Array(W * ch), nx = Float64Array.from({ length: W }, (_, x) => Math.min(f, w - x * f));
+  let n = 0;
+  const row = (out, o) => {
+    for (let x = 0, i = 0; x < W; x++) for (let c = 0; c < ch; c++, i++) out[o + i] = Math.max(0, Math.min(top, (acc[i] / (nx[x] * n) - lo) * k)) + 0.5;
+    acc.fill(0); n = 0;
+  };
+  for await (const s of strips) {
+    const rows = s.length / (w * ch), out = new Arr(Math.floor((n + rows) / f) * W * ch);
+    let o = 0, p = 0;
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < W; x++) for (let j = nx[x]; j > 0; j--) for (let c = 0; c < ch; c++) acc[x * ch + c] += s[p++];
+      if (++n === f) { row(out, o); o += W * ch; }
+    }
+    if (out.length) yield out;
+  }
+  if (n) { const out = new Arr(W * ch); row(out, 0); yield out; }
+}
+
 /** strips を書き出す。write(Uint8Array) は順番に待つ */
 export async function encode(format, info, strips, write) {
+  if (format === 'jpeg') { await encodeJpeg(info, strips, write); return; }
   if (format === 'tiff') {
     await write(tiffHeader(info));
     for await (const s of strips) await write(bytes(s));
