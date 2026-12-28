@@ -235,7 +235,8 @@ function showCands() {
     const b = document.createElement('button'), li = document.createElement('li'), pct = document.createElement('span');
     pct.textContent = c.stage ? '記録' : `一致 ${Math.round(Math.max(0, c.score) * 100)}%`;
     b.append(`${c.rows}行×${c.cols}列　${orderText(c.order)}`, pct);
-    b.setAttribute('aria-pressed', c === S.layout);
+    const same = (a, d) => a === d || (a.order && d.order && !a.stage && !d.stage && a.rows === d.rows && a.cols === d.cols && Object.keys(a.order).every((k) => a.order[k] === d.order[k]));
+    b.setAttribute('aria-pressed', !!same(c, S.layout));
     b.onclick = () => run((my) => applyLayout(c, my));
     li.append(b);
     return li;
