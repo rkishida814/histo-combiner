@@ -1,0 +1,550 @@
+import { cellOf } from './register.js';
+
+const $ = (id) => document.getElementById(id);
+const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
+const FONT = 'Arial, Helvetica, sans-serif';
+
+// ---- ワーカー ----
+class Remote {
+  constructor() {
+    this.w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    this.calls = new Map();
+    this.id = 0;
+    this.w.onmessage = async ({ data: m }) => {
+      const c = this.calls.get(m.id);
+      if (!c) return;
+      if (m.chunk) {
+        try { await c.onChunk(m.chunk); this.w.postMessage({ ack: m.ack }); }
+        catch (e) { this.w.postMessage({ ack: m.ack, error: e.message || '書き込みに失敗しました' }); }
+      } else if (m.progress !== undefined) c.onProgress?.(m.progress);
+      else {
+        this.calls.delete(m.id);
+        if (m.error) c.ng(new Error(m.error)); else c.ok(m.result);
+      }
+    };
+    this.w.onerror = (e) => this.fail(e.message || '計算処理が停止しました');
+  }
+  call(type, args = {}, { transfer = [], onProgress, onChunk } = {}) {
+    return new Promise((ok, ng) => {
+      const id = ++this.id;
+      this.calls.set(id, { ok, ng, onProgress, onChunk });
+      this.w.postMessage({ ...args, type, id }, transfer);
+    });
+  }
+  fail(msg) { for (const c of this.calls.values()) c.ng(new Error(msg)); this.calls.clear(); }
+  stop() { this.w.terminate(); this.fail('中止しました'); }
+}
+const pool = Array.from({ length: Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 1)) }, () => new Remote());
+const aligner = new Remote();
+
+// ---- 状態 ----
+let groups = [], S = null, token = 0, sel = -1, barPos = null, saving = false;
+const view = { s: 1, x: 0, y: 0 };
+
+function busy(text, p) {
+  $('busy').hidden = !text;
+  if (!text) return;
+  $('busyText').textContent = text;
+  if (p === undefined) $('busyBar').removeAttribute('value'); else $('busyBar').value = p;
+}
+function warn(list) {
+  $('warn').replaceChildren(...list.map((t) => Object.assign(document.createElement('li'), { textContent: t })));
+}
+const fmt = (n) => Math.round(n).toLocaleString('ja-JP');
+
+// ---- フォルダ読み込み ----
+const collator = new Intl.Collator('ja', { numeric: true, sensitivity: 'base' });
+const stage = $('stage');
+$('pick').onclick = () => $('dir').click();
+$('dir').onchange = (e) => {
+  openFiles([...e.target.files].map((f) => ({ file: f, path: f.webkitRelativePath || f.name })));
+  e.target.value = '';
+};
+stage.ondragover = (e) => { e.preventDefault(); stage.classList.add('drop'); };
+stage.ondragleave = () => stage.classList.remove('drop');
+stage.ondrop = async (e) => {
+  e.preventDefault();
+  stage.classList.remove('drop');
+  const out = [];
+  const walk = async (en) => {
+    if (en.isFile) { out.push({ file: await new Promise((ok, ng) => en.file(ok, ng)), path: en.fullPath.slice(1) }); return; }
+    const rd = en.createReader();
+    for (;;) {
+      const b = await new Promise((ok, ng) => rd.readEntries(ok, ng));
+      if (!b.length) break;
+      for (const x of b) await walk(x);
+    }
+  };
+  const roots = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  try { for (const r of roots) await walk(r); openFiles(out); }
+  catch (err) { warn([`フォルダを読めませんでした：${err.message}`]); }
+};
+
+// フォルダと名前の型が同じものを1組にする。蛍光の CH1 / CH2 などは別の組に分ける
+function openFiles(list) {
+  if (saving) return;
+  const map = new Map(), dirs = new Map();
+  for (const f of list) {
+    const name = f.path.split('/').pop(), dir = f.path.slice(0, -name.length - 1);
+    if (name.startsWith('.') || !/\.(tiff?|png|jpe?g|bmp|webp)$/i.test(name)) continue;
+    const kind = name.replace(/(ch|channel)?(\d+)/gi, (m, c) => (c ? m : '#'));
+    const key = `${dir}/${kind}`;
+    if (!map.has(key)) map.set(key, { dir, kind, files: [] });
+    map.get(key).files.push(f);
+    if (!dirs.has(dir)) dirs.set(dir, { dir, kind: 'すべての画像', files: [], kinds: new Set() });
+    dirs.get(dir).files.push(f);
+    dirs.get(dir).kinds.add(kind);
+  }
+  groups = [...map.values()].sort((a, b) => b.files.length - a.files.length);
+  for (const d of dirs.values()) if (d.kinds.size > 1) groups.push(d);
+  groups = groups.filter((g) => g.files.length > 1);
+  if (!groups.length) { warn(['つなげられる画像（2枚以上）が見つかりませんでした。連番の画像が入ったフォルダを選んでください。']); return; }
+  for (const g of groups) g.files.sort((a, b) => collator.compare(a.path, b.path));
+  $('groupRow').hidden = groups.length < 2;
+  $('group').replaceChildren(...groups.map((g, i) => new Option(`${g.dir.split('/').pop() || ''}/${g.kind}（${g.files.length}枚）`, i)));
+  loadGroup(groups[0]);
+}
+$('group').onchange = (e) => loadGroup(groups[e.target.value]);
+
+const sigOf = (t) => `${t.width}×${t.height}・${t.channels === 3 ? 'カラー' : '白黒'}${t.bits}bit`;
+
+async function loadGroup(g) {
+  const my = ++token, n = g.files.length, res = Array(n).fill(null), bad = [];
+  S = null; sel = -1; barPos = null;
+  $('work').disabled = true; $('empty').hidden = true; $('zoom').hidden = true; $('info').textContent = '';
+  warn([]); draw();
+  let next = 0, done = 0;
+  busy(`画像を読み込み中 0 / ${n}`, 0);
+  await Promise.all(pool.map(async (w) => {
+    while (next < n && my === token) {
+      const i = next++;
+      try { res[i] = await w.call('load', { file: g.files[i].file }); } catch (e) { bad.push([g.files[i].file.name, e.message]); }
+      done++;
+      if (my === token) busy(`画像を読み込み中 ${done} / ${n}`, done / n);
+    }
+  }));
+  if (my !== token) return;
+
+  // 大きさ・形式が多数派と違うもの（連結済みの画像など）は外す
+  const count = new Map();
+  for (const t of res) if (t) count.set(sigOf(t), (count.get(sigOf(t)) || 0) + 1);
+  const major = [...count].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const msgs = [], tiles = [], odd = [];
+  if (bad.length) msgs.push(`${bad.length}枚を読めませんでした（${bad[0][0]}：${bad[0][1]}）。抜けた分だけ並びがずれることがあります。`);
+  res.forEach((t, i) => {
+    if (!t) return;
+    const { file } = g.files[i];
+    if (sigOf(t) === major) tiles.push({ ...t, file, name: file.name }); else odd.push(file.name);
+  });
+  if (odd.length) msgs.push(`大きさや形式が違う${odd.length}枚を除きました（${odd.slice(0, 3).join('、')}${odd.length > 3 ? ' など' : ''}）。`);
+  if (tiles.length < 2) {
+    busy(''); $('empty').hidden = false;
+    warn([...msgs, 'つなげられる画像が2枚以上ありませんでした。']);
+    return;
+  }
+  warn(msgs);
+
+  const t0 = tiles[0];
+  const win = t0.bits === 8 ? [0, 255] : [Math.min(...tiles.map((t) => t.min)), Math.max(...tiles.map((t) => t.max))];
+  busy('並び方を調べています');
+  try {
+    await Promise.all(tiles.map(async (t, i) => {
+      t.bmp = await pool[i % pool.length].call('bitmap', { w: t.small.w, h: t.small.h, channels: t.channels, data: t.small.data, win }, { transfer: [t.small.data.buffer] });
+      t.small = null;
+    }));
+    const forAlign = tiles.map(({ width, height, gw, gh, gray, stage: st }) => ({ width, height, gw, gh, gray, stage: st }));
+    const stagePos = await aligner.call('init', { div: t0.div, tiles: forAlign }, { transfer: tiles.map((t) => t.gray.buffer) });
+    if (my !== token) return;
+    for (const t of tiles) t.gray = null;
+    const white = t0.bits === 8 ? 255 : win[1] < 4096 ? 4095 : 65535;
+    S = { tiles, W: t0.width, H: t0.height, ch: t0.channels, bits: t0.bits, win, white, name: g.dir.split('/').pop() || 'image', stagePos, cands: [], pos: null, manual: [], pairs: [], full: new Map(), umpp: t0.umpp };
+    $('nudge').checked = false; $('nudgeHelp').hidden = true;
+    $('info').textContent = `${tiles.length}枚、1枚 ${sigOf(t0)}（${t0.name} 〜 ${tiles[tiles.length - 1].name}）`;
+    $('umpp').value = t0.umpp ? Number(t0.umpp.toPrecision(6)) : '';
+    $('umppSrc').textContent = t0.umpp ? `${t0.umppSource}から読み取りました。` : '縮尺の記録がありません。数値を入れるとスケールバーを付けられます。';
+    $('len').value = '';
+    $('place').value = 'out-r';
+    $('bg').value = t0.bits === 16 ? 'black' : 'white';
+    $('color').value = t0.bits === 16 ? 'white' : 'black';
+    if (stagePos) {
+      S.cands = [{ ...stagePos, stage: true }];
+      await applyLayout(S.cands[0], my, true);
+    } else await guess(my);
+  } catch (e) {
+    if (my === token) { busy(''); warn([...msgs, `処理できませんでした：${e.message}`]); }
+  }
+}
+
+// ---- 並び方 ----
+const orderText = (o) => (o ? `${o.right ? '右' : '左'}${o.bottom ? '下' : '上'}から${o.byCol ? '縦' : '横'}・${o.snake ? '折り返し' : '戻る'}` : '記録どおり');
+
+async function guess(my = token) {
+  const st = S;
+  const list = await aligner.call('guess', {}, { onProgress: (p) => my === token && busy('折り返しの位置を推定中', p) });
+  if (my !== token) return;
+  if (!list.length) throw new Error('並び方の候補を作れませんでした');
+  st.cands = [...(st.stagePos ? [{ ...st.stagePos, stage: true }] : []), ...list];
+  if (st.pos) showCands(); else await applyLayout(st.cands[0], my, true);
+}
+
+async function run(f) {
+  const my = token;
+  $('work').disabled = true;
+  try { await f(my); } catch (e) { if (my === token) warn([`処理できませんでした：${e.message}`]); }
+  if (my === token) { busy(''); $('work').disabled = !S?.pos; }
+}
+$('guess').onclick = () => run(guess);
+
+function foundText(L) {
+  if (L.stage) return '撮影位置の記録が画像に残っていたので、それに従って並べました。';
+  if (L.manual) return '指定された並び方で合わせました。';
+  return L.score >= 0.6 ? '画像の模様から推定しました。' : '画像の模様から推定しましたが、確実ではありません。下の候補と見比べてください。';
+}
+function fitText(pairs) {
+  const all = pairs.length, ok = pairs.filter((p) => p.ok).length;
+  const head = `隣り合う${all}か所のうち${ok}か所で模様が一致しました。`;
+  if (ok === all) return head;
+  return head + (ok < all * 0.6 ? '並び方が違う可能性があります。' : '残りは模様が少ないため、周りの間隔から位置を決めています（「番号と境目を表示」で橙色の線）。');
+}
+
+async function applyLayout(L, my = token, first = false) {
+  const st = S;
+  const cells = L.cells || st.tiles.map((_, i) => cellOf(i, L.rows, L.cols, L.order));
+  busy('位置を合わせています', 0);
+  const r = await aligner.call('align', { cells, steps: L.steps || null }, { onProgress: (p) => my === token && busy('位置を合わせています', p) });
+  if (my !== token) return;
+  if (r.score !== null) L.score = r.score;
+  Object.assign(st, { layout: L, cells, pos: r.pos, pairs: r.pairs, manual: st.tiles.map(() => ({ x: 0, y: 0 })), fresh: true });
+  sel = -1; $('undo').hidden = true;
+  $('rows').value = L.rows; $('cols').value = L.cols;
+  if (L.order) {
+    $('corner').value = (L.order.bottom ? 'b' : 't') + (L.order.right ? 'r' : 'l');
+    $('dirn').value = L.order.byCol ? 'col' : 'row';
+    $('snake').value = L.order.snake ? '1' : '0';
+  }
+  $('found').textContent = foundText(L);
+  $('fit').textContent = fitText(r.pairs);
+  refresh();
+  if (first) { defaultBar(); refresh(); }
+  busy(''); $('zoom').hidden = false; $('work').disabled = false;
+  fitView(); showCands();
+}
+
+function showCands() {
+  $('cands').replaceChildren(...S.cands.map((c) => {
+    const b = document.createElement('button'), li = document.createElement('li'), pct = document.createElement('span');
+    pct.textContent = c.stage ? '記録' : `一致 ${Math.round(Math.max(0, c.score) * 100)}%`;
+    b.append(`${c.rows}行×${c.cols}列　${orderText(c.order)}`, pct);
+    b.setAttribute('aria-pressed', c === S.layout);
+    b.onclick = () => run((my) => applyLayout(c, my));
+    li.append(b);
+    return li;
+  }));
+}
+
+function manualLayout(rows, cols) {
+  const c = $('corner').value;
+  const order = { byCol: $('dirn').value === 'col', snake: $('snake').value === '1', right: c[1] === 'r', bottom: c[0] === 'b' };
+  run((my) => applyLayout({ rows, cols, manual: true, order }, my));
+}
+const intOf = (id) => Math.max(1, Math.min(S.tiles.length, Math.round(Number($(id).value)) || 1));
+// 片方を直すと、枚数に合わせてもう片方も決まる
+$('rows').onchange = () => { const r = intOf('rows'); manualLayout(r, Math.ceil(S.tiles.length / r)); };
+$('cols').onchange = () => { const c = intOf('cols'); manualLayout(Math.ceil(S.tiles.length / c), c); };
+$('swap').onclick = () => manualLayout(intOf('cols'), intOf('rows'));
+for (const id of ['corner', 'dirn', 'snake']) $(id).onchange = () => manualLayout(intOf('rows'), intOf('cols'));
+
+// ---- 位置とスケールバー ----
+function refresh() {
+  if (!S?.pos) return;
+  const { W, H } = S, p = S.pos.map((q, i) => ({ x: q.x + S.manual[i].x, y: q.y + S.manual[i].y }));
+  const x0 = Math.min(...p.map((q) => q.x)), y0 = Math.min(...p.map((q) => q.y));
+  S.p = p;
+  S.box = { x: x0, y: y0, w: Math.max(...p.map((q) => q.x)) + W - x0, h: Math.max(...p.map((q) => q.y)) + H - y0 };
+  // 各画像の受け持ち範囲（隣との中間線まで）
+  const at = new Map(S.cells.map((c, i) => [`${c.r},${c.c}`, i]));
+  S.own = S.cells.map(({ r, c }, i) => {
+    const q = p[i], near = (dr, dc) => p[at.get(`${r + dr},${c + dc}`)];
+    const l = near(0, -1), rt = near(0, 1), u = near(-1, 0), d = near(1, 0);
+    const a = l ? Math.max(q.x, (l.x + W + q.x) / 2) : q.x, b = rt ? Math.min(q.x + W, (q.x + W + rt.x) / 2) : q.x + W;
+    const t = u ? Math.max(q.y, (u.y + H + q.y) / 2) : q.y, e = d ? Math.min(q.y + H, (q.y + H + d.y) / 2) : q.y + H;
+    return { x: a, y: t, w: Math.max(0, b - a), h: Math.max(0, e - t) };
+  });
+  layoutBar(); draw();
+}
+
+function defaultLength() {
+  const t = S.box.w * S.umpp * 0.12, e = 10 ** Math.floor(Math.log10(t));
+  const len = [1, 2, 5, 10].map((k) => k * e).reduce((a, b) => (Math.abs(b - t) < Math.abs(a - t) ? b : a));
+  $('len').value = Number(len.toPrecision(3));
+}
+function defaultBar() {
+  const m = Math.min(S.box.w, S.box.h);
+  $('font').value = Math.max(12, Math.round(m * 0.02));
+  $('thick').value = Math.max(2, Math.round(m * 0.003));
+  if (S.umpp) defaultLength();
+}
+
+const measure = document.createElement('canvas').getContext('2d');
+const num = (id) => Number($(id).value) || 0;
+function readUmpp() {
+  const v = num('umpp'), rec = S.tiles[0].umpp;
+  // 欄には丸めた値を出しているので、変えられていなければ記録の値をそのまま使う
+  return v > 0 ? (rec && Math.abs(v / rec - 1) < 1e-5 ? rec : v) : null;
+}
+
+function layoutBar() {
+  const B = S.box, len = num('len'), font = num('font'), thick = Math.max(1, Math.round(num('thick')));
+  S.umpp = readUmpp();
+  S.bar = null;
+  S.out = { ...B };
+  if ($('barOn').checked && S.umpp && len > 0) {
+    const unit = $('unit').value;
+    const text = unit === 'none' || !font ? '' : unit === 'mm' ? `${Number((len / 1000).toPrecision(6))} mm` : `${len} µm`;
+    measure.font = `${font}px ${FONT}`;
+    const px = Math.max(1, Math.round(len / S.umpp)), w = Math.max(px, Math.ceil(measure.measureText(text).width) + 2);
+    const th = text ? Math.round(font * 1.25) : 0, h = th + thick, pad = Math.max(8, Math.round(Math.min(B.w, B.h) * 0.015));
+    const place = $('place').value;
+    let x, y;
+    if (place === 'free' && barPos) ({ x, y } = barPos);
+    else {
+      x = place.endsWith('l') ? B.x + pad : B.x + B.w - pad - w;
+      y = place.startsWith('out') ? B.y + B.h + pad : B.y + B.h - pad - h;
+    }
+    x = Math.round(x); y = Math.round(y);
+    S.bar = { x, y, w, h, px, thick, font, text, th, color: $('color').value };
+    if (x < B.x || y < B.y || x + w > B.x + B.w || y + h > B.y + B.h) {
+      const x0 = Math.min(B.x, x - pad), y0 = Math.min(B.y, y - pad);
+      S.out = { x: x0, y: y0, w: Math.max(B.x + B.w, x + w + pad) - x0, h: Math.max(B.y + B.h, y + h + pad) - y0 };
+    }
+  }
+  const bytes = S.out.w * S.out.h * S.ch * (S.bits / 8);
+  const vol = bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+  $('size').textContent = `${fmt(S.out.w)} × ${fmt(S.out.h)} 画素。縮小せず、元の画像と同じ細かさで保存します。${$('format').value === 'tiff' ? `容量は約${vol}。` : ''}`;
+}
+
+function paintBar(c, b, ox, oy) {
+  c.fillStyle = b.color; c.textAlign = 'center'; c.textBaseline = 'alphabetic'; c.font = `${b.font}px ${FONT}`;
+  if (b.text) c.fillText(b.text, ox + b.w / 2, oy + b.font * 0.92);
+  c.fillRect(ox + Math.round((b.w - b.px) / 2), oy + b.th, b.px, b.thick);
+}
+
+$('umpp').onchange = () => {
+  S.umpp = readUmpp();
+  if (S.umpp && !num('len')) defaultLength();
+  $('umppSrc').textContent = !S.umpp ? '数値を入れるとスケールバーを付けられます。' : S.umpp === S.tiles[0].umpp ? `${S.tiles[0].umppSource}から読み取りました。` : '入力した値を使います。';
+  refresh();
+};
+for (const id of ['barOn', 'len', 'font', 'thick', 'unit', 'color', 'place', 'bg', 'format']) {
+  $(id).addEventListener('input', () => { $('barBox').hidden = !$('barOn').checked; refresh(); });
+}
+
+// ---- 表示 ----
+const cv = $('view'), cx = cv.getContext('2d');
+let raf = 0;
+function draw() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; paint(); }); }
+new ResizeObserver(() => { if (S?.fresh) fitView(); else draw(); }).observe(stage);
+
+function fitView() {
+  if (!S?.out) return;
+  const w = stage.clientWidth, h = stage.clientHeight, o = S.out;
+  view.s = Math.min((w - 40) / o.w, (h - 90) / o.h);
+  view.x = (w - o.w * view.s) / 2 - o.x * view.s;
+  view.y = (h - 40 - o.h * view.s) / 2 - o.y * view.s;
+  draw();
+}
+function zoomAt(f, mx = stage.clientWidth / 2, my = stage.clientHeight / 2) {
+  if (!S?.p) return;
+  const s = Math.max(0.005, Math.min(16, view.s * f)), k = s / view.s;
+  view.x = mx - (mx - view.x) * k; view.y = my - (my - view.y) * k; view.s = s;
+  S.fresh = false;
+  draw();
+}
+$('zin').onclick = () => zoomAt(1.5);
+$('zout').onclick = () => zoomAt(1 / 1.5);
+$('zfit').onclick = () => { if (S) { S.fresh = true; fitView(); } };
+$('z100').onclick = () => zoomAt(1 / (devicePixelRatio || 1) / view.s);
+
+// 拡大したときだけ、見えている画像を原寸で読み直す
+function fullBitmap(i) {
+  const st = S, e = st.full.get(i);
+  if (e) { st.full.delete(i); st.full.set(i, e); return e.bmp; }
+  if ([...st.full.values()].filter((q) => !q.bmp).length >= pool.length) return null;
+  const q = { bmp: null };
+  st.full.set(i, q);
+  pool[i % pool.length].call('full', { file: st.tiles[i].file, win: st.win }).then((b) => {
+    if (S !== st) { b.close(); return; }
+    q.bmp = b;
+    for (const [k, v] of st.full) {
+      if (st.full.size <= FULL_CACHE) break;
+      if (v.bmp && k !== i) { if (v.bmp !== st.tiles[k].bmp) v.bmp.close(); st.full.delete(k); }
+    }
+    draw();
+  }).catch(() => { q.bmp = st.tiles[i].bmp; });
+  return null;
+}
+
+function paint() {
+  const dpr = devicePixelRatio || 1, cw = Math.round(stage.clientWidth * dpr), chh = Math.round(stage.clientHeight * dpr);
+  if (cv.width !== cw || cv.height !== chh) { cv.width = cw; cv.height = chh; }
+  cx.setTransform(1, 0, 0, 1, 0, 0);
+  cx.clearRect(0, 0, cw, chh);
+  if (!S?.p) return;
+  const { W, H } = S, s = view.s * dpr, X = (x) => view.x * dpr + x * s, Y = (y) => view.y * dpr + y * s, o = S.out;
+  $('zval').textContent = `${(s * 100).toFixed(s < 0.1 ? 1 : 0)}%`;
+  cx.fillStyle = $('bg').value;
+  cx.fillRect(X(o.x), Y(o.y), o.w * s, o.h * s);
+  cx.imageSmoothingEnabled = s < 2; cx.imageSmoothingQuality = 'high';
+  const vis = [];
+  S.own.forEach((c, i) => { if (X(c.x) < cw && X(c.x + c.w) > 0 && Y(c.y) < chh && Y(c.y + c.h) > 0) vis.push(i); });
+  const sharp = s * W > S.tiles[0].bmp.width * 1.3 && vis.length <= FULL_CACHE;
+  const put = (i, c) => {
+    const b = (sharp && fullBitmap(i)) || S.tiles[i].bmp, q = S.p[i];
+    const x0 = Math.round(X(c.x)), y0 = Math.round(Y(c.y)), w = Math.round(X(c.x + c.w)) - x0, h = Math.round(Y(c.y + c.h)) - y0;
+    const fx = b.width / W / s, fy = b.height / H / s;
+    if (w > 0 && h > 0) cx.drawImage(b, (x0 - X(q.x)) * fx, (y0 - Y(q.y)) * fy, w * fx, h * fy, x0, y0, w, h);
+  };
+  for (const i of vis) put(i, S.own[i]);
+  if ($('grid').checked) paintGrid(vis, s, X, Y, dpr);
+  if (sel >= 0) {
+    const q = S.p[sel], c = { x: q.x, y: q.y, w: W, h: H };
+    cx.globalAlpha = 0.6; put(sel, c); cx.globalAlpha = 1;
+    cx.lineWidth = 2 * dpr; cx.strokeStyle = '#c81e6a';
+    cx.strokeRect(X(q.x), Y(q.y), W * s, H * s);
+  }
+  if (S.bar) {
+    cx.setTransform(s, 0, 0, s, view.x * dpr, view.y * dpr);
+    paintBar(cx, S.bar, S.bar.x, S.bar.y);
+    cx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+}
+
+function paintGrid(vis, s, X, Y, dpr) {
+  cx.lineWidth = dpr; cx.strokeStyle = '#1769c2';
+  for (const i of vis) { const c = S.own[i]; cx.strokeRect(X(c.x), Y(c.y), c.w * s, c.h * s); }
+  cx.lineWidth = 3 * dpr; cx.strokeStyle = '#f08a00';
+  for (const p of S.pairs) {
+    if (p.ok) continue;
+    const c = S.own[p.b];
+    cx.beginPath(); cx.moveTo(X(c.x), Y(c.y));
+    cx.lineTo(X(c.x + (p.axis ? c.w : 0)), Y(c.y + (p.axis ? 0 : c.h)));
+    cx.stroke();
+  }
+  const f = Math.max(10 * dpr, Math.min(28 * dpr, S.W * s * 0.2));
+  cx.font = `600 ${f}px ${FONT}`; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+  cx.lineWidth = 3 * dpr; cx.strokeStyle = '#fff'; cx.fillStyle = '#123f75';
+  for (const i of vis) {
+    const c = S.own[i], a = X(c.x + c.w / 2), b = Y(c.y + c.h / 2);
+    cx.strokeText(i + 1, a, b); cx.fillText(i + 1, a, b);
+  }
+}
+
+// ---- マウスとキー ----
+let drag = null;
+const ptr = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+const toImage = (m) => ({ x: (m.x - view.x) / view.s, y: (m.y - view.y) / view.s });
+const within = (q, c, k = 0) => q.x >= c.x - k && q.y >= c.y - k && q.x < c.x + c.w + k && q.y < c.y + c.h + k;
+const onBar = (m) => !!S?.bar && !$('work').disabled && within(toImage(m), S.bar, 8 / view.s);
+const pick = (q) => S.own.findIndex((c) => within(q, c));
+
+cv.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const m = ptr(e);
+  zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015) * (e.deltaMode ? 20 : 1)), m.x, m.y);
+}, { passive: false });
+cv.onpointerdown = (e) => {
+  if (!S?.p || e.button) return;
+  const m = ptr(e), q = toImage(m);
+  cv.setPointerCapture(e.pointerId);
+  if (onBar(m)) { drag = { kind: 'bar', m, x: S.bar.x, y: S.bar.y }; return; }
+  const edit = $('nudge').checked && !$('work').disabled;
+  const own = edit && sel >= 0 && within(q, { ...S.p[sel], w: S.W, h: S.H });
+  drag = own ? { kind: 'tile', m, q, x: S.manual[sel].x, y: S.manual[sel].y } : { kind: 'pan', m, q: edit ? q : null, x: view.x, y: view.y };
+};
+cv.onpointermove = (e) => {
+  const m = ptr(e);
+  if (!drag) { cv.style.cursor = onBar(m) ? 'move' : 'grab'; return; }
+  const dx = m.x - drag.m.x, dy = m.y - drag.m.y;
+  if (Math.hypot(dx, dy) > 3) drag.moved = true;
+  if (!drag.moved) return;
+  if (drag.kind === 'bar') {
+    barPos = { x: drag.x + dx / view.s, y: drag.y + dy / view.s };
+    $('place').value = 'free';
+    refresh();
+  } else if (drag.kind === 'tile') {
+    S.manual[sel] = { x: Math.round(drag.x + dx / view.s), y: Math.round(drag.y + dy / view.s) };
+    $('undo').hidden = false;
+    refresh();
+  } else { view.x = drag.x + dx; view.y = drag.y + dy; S.fresh = false; draw(); }
+};
+cv.onpointerup = cv.onpointercancel = () => {
+  if (drag && !drag.moved && drag.q && S?.p) { sel = pick(drag.q); draw(); }
+  drag = null;
+};
+$('grid').onchange = draw;
+$('nudge').onchange = () => { sel = -1; $('nudgeHelp').hidden = !$('nudge').checked; draw(); };
+$('undo').onclick = () => { S.manual = S.tiles.map(() => ({ x: 0, y: 0 })); $('undo').hidden = true; refresh(); };
+addEventListener('keydown', (e) => {
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!d || sel < 0 || !S?.p || $('work').disabled || e.target.matches?.('select, input[type=number]')) return;
+  e.preventDefault();
+  const k = e.shiftKey ? 10 : 1;
+  S.manual[sel].x += d[0] * k; S.manual[sel].y += d[1] * k;
+  $('undo').hidden = false;
+  refresh();
+});
+
+// ---- 保存 ----
+function barMask(b) {
+  const c = new OffscreenCanvas(b.w, b.h).getContext('2d');
+  paintBar(c, b, 0, 0);
+  const d = c.getImageData(0, 0, b.w, b.h).data, alpha = new Uint8Array(b.w * b.h);
+  for (let i = 0; i < alpha.length; i++) alpha[i] = d[i * 4 + 3];
+  return { x: b.x, y: b.y, w: b.w, h: b.h, alpha, color: b.color };
+}
+
+$('save').onclick = async () => {
+  const st = S, format = $('format').value, ext = format === 'tiff' ? '.tif' : '.png', mime = `image/${format}`;
+  const name = `${st.name}_stitched${ext}`;
+  let sink = null, parts = [];
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await showSaveFilePicker({ suggestedName: name, types: [{ description: '画像', accept: { [mime]: [ext] } }] });
+      sink = await h.createWritable();
+    } catch (e) {
+      if (e.name !== 'AbortError') warn([`保存先を開けませんでした：${e.message}`]);
+      return;
+    }
+  }
+  const w = new Remote();
+  saving = true;
+  for (const id of ['work', 'pick', 'group']) $(id).disabled = true;
+  $('cancel').hidden = false; $('cancel').onclick = () => w.stop();
+  warn([]); busy('保存しています', 0);
+  try {
+    const job = {
+      size: { w: st.W, h: st.H }, pos: st.p, channels: st.ch, bits: st.bits, out: st.out, band: num('band'),
+      bg: $('bg').value === 'white' ? st.white : 0, white: st.white, umpp: st.umpp, overlay: st.bar && barMask(st.bar),
+    };
+    await w.call('save', { files: st.tiles.map((t) => t.file), format, job }, {
+      onProgress: (p) => busy(`保存しています ${Math.round(p * 100)}%`, p),
+      onChunk: async (u) => { if (sink) await sink.write(u); else parts.push(new Blob([u])); },
+    });
+    if (sink) await sink.close();
+    else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(parts, { type: mime })); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    busy('保存しました', 1);
+    const my = token;
+    setTimeout(() => { if (!saving && my === token) busy(''); }, 2500);
+  } catch (e) {
+    try { await sink?.abort(); } catch { /* 書きかけのファイルはブラウザが捨てる */ }
+    busy('');
+    warn([e.message === '中止しました' ? '保存を中止しました。' : `保存できませんでした：${e.message}`]);
+  }
+  w.stop(); parts = [];
+  saving = false; $('cancel').hidden = true;
+  for (const id of ['work', 'pick', 'group']) $(id).disabled = false;
+};

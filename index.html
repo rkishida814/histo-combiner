@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- connect-src 'none'：このページからの通信をブラウザ側で禁止し、画像が外へ送られないようにする -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Histo Combiner：組織画像を縮小せずにつなぐ</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b8326f' d='M1 1h8v8H1z'/%3E%3Cpath fill='%23273a5e' fill-opacity='.85' d='M7 7h8v8H7z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="side">
+  <header>
+    <h1>Histo Combiner</h1>
+    <p>分割撮影した組織画像を、縮小せずにつなぎます。画像はこのパソコンの外へ送られません。</p>
+  </header>
+
+  <section>
+    <h2>画像</h2>
+    <button id="pick" class="primary">フォルダを選ぶ</button>
+    <input id="dir" type="file" webkitdirectory multiple hidden>
+    <label id="groupRow" class="row" hidden><span>画像の組</span><select id="group"></select></label>
+    <p id="info" class="note"></p>
+    <ul id="warn" class="warn"></ul>
+  </section>
+
+  <fieldset id="work" disabled>
+  <section>
+    <h2>並び方</h2>
+    <p id="found" class="note"></p>
+    <div class="dims">
+      <label>行（縦）<input id="rows" type="number" min="1"></label>
+      <span>×</span>
+      <label>列（横）<input id="cols" type="number" min="1"></label>
+      <button id="swap" title="行と列の数を入れ替える">入れ替え</button>
+    </div>
+    <label class="row"><span>1枚目の位置</span><select id="corner"><option value="tl">左上</option><option value="tr">右上</option><option value="bl">左下</option><option value="br">右下</option></select></label>
+    <label class="row"><span>進む向き</span><select id="dirn"><option value="row">横に進む</option><option value="col">縦に進む</option></select></label>
+    <label class="row"><span>端まで来たら</span><select id="snake"><option value="1">折り返す</option><option value="0">元の端に戻る</option></select></label>
+    <button id="guess">画像の模様から候補を出す</button>
+    <ol id="cands"></ol>
+  </section>
+
+  <section>
+    <h2>位置合わせ</h2>
+    <p id="fit" class="note"></p>
+    <label class="check"><input id="grid" type="checkbox">番号と境目を表示</label>
+    <label class="check"><input id="nudge" type="checkbox">画像を手で動かす</label>
+    <p id="nudgeHelp" class="note" hidden>動かす画像をクリックして選び、ドラッグか矢印キー（1画素ずつ、Shiftで10画素）で動かします。</p>
+    <button id="undo" hidden>手で動かした分を元に戻す</button>
+    <label class="row"><span>継ぎ目</span><select id="band"><option value="60">境目だけ混ぜる</option><option value="0">混ぜない</option></select></label>
+    <p class="note">「境目だけ混ぜる」は境目の幅60画素の明るさの段差をなじませます。「混ぜない」は全画素が元の値のままです。</p>
+  </section>
+
+  <section>
+    <h2>スケールバー</h2>
+    <label class="check"><input id="barOn" type="checkbox" checked>スケールバーを付ける</label>
+    <div id="barBox">
+      <label class="row"><span>縮尺（µm/画素）</span><input id="umpp" type="number" min="0" step="any" placeholder="未設定"></label>
+      <p id="umppSrc" class="note"></p>
+      <label class="row"><span>長さ（µm）</span><input id="len" type="number" min="0" step="any"></label>
+      <label class="row"><span>文字の大きさ（画素）</span><input id="font" type="number" min="0" step="10"></label>
+      <label class="row"><span>線の太さ（画素）</span><input id="thick" type="number" min="1"></label>
+      <label class="row"><span>単位の表示</span><select id="unit"><option value="um">µm</option><option value="mm">mm</option><option value="none">文字なし</option></select></label>
+      <label class="row"><span>バーの色</span><select id="color"><option value="black">黒</option><option value="white">白</option></select></label>
+      <label class="row"><span>位置</span><select id="place"><option value="out-r">画像の外・右下</option><option value="out-l">画像の外・左下</option><option value="in-r">画像の中・右下</option><option value="in-l">画像の中・左下</option><option value="free" hidden>ドラッグした位置</option></select></label>
+      <p class="note">バーは画面上でドラッグできます。画像の外に置くと、その分だけ余白が広がります。</p>
+    </div>
+    <label class="row"><span>余白の色</span><select id="bg"><option value="white">白</option><option value="black">黒</option></select></label>
+  </section>
+
+  <section>
+    <h2>保存</h2>
+    <label class="row"><span>形式</span><select id="format"><option value="tiff">TIFF（無圧縮）</option><option value="png">PNG（可逆）</option></select></label>
+    <p id="size" class="note"></p>
+    <button id="save" class="primary">連結画像を保存</button>
+  </section>
+  </fieldset>
+</aside>
+
+<main id="stage">
+  <canvas id="view"></canvas>
+  <div id="empty">
+    <p>連番の画像が入ったフォルダを、ここにドロップするか「フォルダを選ぶ」で指定してください。</p>
+    <p class="note">TIFF（8 / 16 bit）、PNG、JPEG、BMP、WebP</p>
+  </div>
+  <div id="zoom" hidden><button id="zout" aria-label="縮小">−</button><output id="zval"></output><button id="zin" aria-label="拡大">＋</button><button id="zfit">全体</button><button id="z100">原寸</button></div>
+  <div id="busy" role="status" hidden><span id="busyText"></span><progress id="busyBar" max="1"></progress><button id="cancel" hidden>中止</button></div>
+</main>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
