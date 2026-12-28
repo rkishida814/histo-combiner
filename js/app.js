@@ -1,4 +1,5 @@
 import { cellOf } from './register.js';
+import { installZoomPop } from './zoom-pop.js';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -112,7 +113,7 @@ async function loadGroup(g) {
   const my = ++token, n = g.files.length, res = Array(n).fill(null), bad = [];
   S = null; sel = -1; barPos = null;
   $('work').disabled = true; $('empty').hidden = true; $('zoom').hidden = true; $('info').textContent = '';
-  warn([]); draw();
+  hideZoomPop(); warn([]); draw();
   let next = 0, done = 0;
   busy(`画像を読み込み中 0 / ${n}`, 0);
   await Promise.all(pool.map(async (w) => {
@@ -346,10 +347,11 @@ let raf = 0;
 function draw() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; paint(); }); }
 new ResizeObserver(() => { if (S?.fresh) fitView(); else draw(); }).observe(stage);
 
+const fitScale = () => Math.min((stage.clientWidth - 40) / S.out.w, (stage.clientHeight - 90) / S.out.h);
 function fitView() {
   if (!S?.out) return;
   const w = stage.clientWidth, h = stage.clientHeight, o = S.out;
-  view.s = Math.min((w - 40) / o.w, (h - 90) / o.h);
+  view.s = fitScale();
   view.x = (w - o.w * view.s) / 2 - o.x * view.s;
   view.y = (h - 40 - o.h * view.s) / 2 - o.y * view.s;
   draw();
@@ -493,6 +495,30 @@ addEventListener('keydown', (e) => {
   S.manual[sel].x += d[0] * k; S.manual[sel].y += d[1] * k;
   $('undo').hidden = false;
   refresh();
+});
+
+// ---- 虫眼鏡 ----
+// バーの左端が全体表示、右端が全体表示の8倍か原寸の200%の大きいほう。同じ長さを動かせば同じ割合だけ変わる
+const zoomRange = () => { const lo = fitScale(); return [lo, Math.max(lo * 8, 2 / (devicePixelRatio || 1))]; };
+let pin = null; // カーソルを止めた場所：表示の中の位置 m と、画像の中の位置 q
+const hideZoomPop = installZoomPop({
+  area: cv,
+  avoid: [$('zoom'), $('busy')],
+  allowed: (x, y) => !!S?.p && !drag && !onBar(ptr({ clientX: x, clientY: y })),
+  get: () => {
+    const [lo, hi] = zoomRange(), v = view.s * (devicePixelRatio || 1) * 100;
+    return { t: Math.log(view.s / lo) / Math.log(hi / lo), label: `${v.toFixed(v < 10 ? 1 : 0)}%` };
+  },
+  start: (x, y) => { const m = ptr({ clientX: x, clientY: y }); pin = { m, q: toImage(m) }; },
+  set: (t) => {
+    if (!S?.p) return;
+    if (t === 0) { S.fresh = true; fitView(); return; }
+    const [lo, hi] = zoomRange();
+    view.s = lo * (hi / lo) ** t;
+    view.x = pin.m.x - pin.q.x * view.s; view.y = pin.m.y - pin.q.y * view.s;
+    S.fresh = false;
+    draw();
+  },
 });
 
 // ---- 保存 ----
