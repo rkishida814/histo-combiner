@@ -1,1 +1,1 @@
-{ "name": "histo-combiner", "private": true, "type": "module", "scripts": { "test": "node --test test/*.test.js" } }
+{ "name": "histo-combiner", "private": true, "type": "module", "scripts": { "stamp": "node stamp.mjs", "test": "node stamp.mjs --check && node --test test/*.test.js" } }
