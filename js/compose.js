@@ -1,5 +1,5 @@
 // 原寸での合成と書き出し。合成は1画素を1画素として写す。縮小と JPEG は、保存時に選んだときだけ使う。
-import { encodeJpeg } from './jpeg.js?v=72d51f80';
+import { encodeJpeg } from './jpeg.js?v=47ce6198';
 
 /**
  * 上から帯状に合成して渡す（全体を一度にメモリへ載せない）。

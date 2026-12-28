@@ -21,6 +21,7 @@ button.primary { width:100%; min-height:40px; background:var(--accent); border-c
 button.primary:hover:not(:disabled) { background:#8a1f50; }
 :focus-visible { outline:2px solid #2563a8; outline-offset:2px; }
 .row { display:grid; grid-template-columns:minmax(0,1fr) 150px; align-items:center; gap:8px; margin:6px 0; }
+.row.wide { grid-template-columns:minmax(0,1fr) 205px; }
 .row select, .row input { width:100%; min-width:0; }
 .check { display:flex; gap:8px; align-items:center; margin:6px 0; }
 .check input { width:16px; height:16px; accent-color:var(--accent); }

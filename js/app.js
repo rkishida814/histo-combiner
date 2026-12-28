@@ -1,5 +1,5 @@
-import { cellOf } from './register.js?v=72d51f80';
-import { installZoomPop } from './zoom-pop.js?v=72d51f80';
+import { cellOf } from './register.js?v=47ce6198';
+import { installZoomPop } from './zoom-pop.js?v=47ce6198';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -8,7 +8,7 @@ const FONT = 'Arial, Helvetica, sans-serif';
 // ---- ワーカー ----
 class Remote {
   constructor() {
-    this.w = new Worker(new URL('./worker.js?v=72d51f80', import.meta.url), { type: 'module' });
+    this.w = new Worker(new URL('./worker.js?v=47ce6198', import.meta.url), { type: 'module' });
     this.calls = new Map();
     this.id = 0;
     this.w.onmessage = async ({ data: m }) => {
