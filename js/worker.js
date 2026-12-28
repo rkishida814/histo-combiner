@@ -1,6 +1,6 @@
-import { decodeTiff, readTiffMeta } from './tiff.js?v=be15b540';
-import { Registrar, toGray } from './register.js?v=be15b540';
-import { composeStrips, encode } from './compose.js?v=be15b540';
+import { decodeTiff, readTiffMeta } from './tiff.js?v=db6a6757';
+import { Registrar, toGray } from './register.js?v=db6a6757';
+import { composeStrips, encode } from './compose.js?v=db6a6757';
 
 let reg = null;
 const acks = new Map();

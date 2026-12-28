@@ -1,5 +1,5 @@
-import { cellOf } from './register.js?v=be15b540';
-import { installZoomPop } from './zoom-pop.js?v=be15b540';
+import { cellOf } from './register.js?v=db6a6757';
+import { installZoomPop } from './zoom-pop.js?v=db6a6757';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -8,7 +8,7 @@ const FONT = 'Arial, Helvetica, sans-serif';
 // ---- ワーカー ----
 class Remote {
   constructor() {
-    this.w = new Worker(new URL('./worker.js?v=be15b540', import.meta.url), { type: 'module' });
+    this.w = new Worker(new URL('./worker.js?v=db6a6757', import.meta.url), { type: 'module' });
     this.calls = new Map();
     this.id = 0;
     this.w.onmessage = async ({ data: m }) => {
@@ -452,8 +452,17 @@ const pick = (q) => S.own.findIndex((c) => within(q, c));
 
 cv.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const m = ptr(e);
-  zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015) * (e.deltaMode ? 20 : 1)), m.x, m.y);
+  if (!S?.p || drag) return;
+  const k = e.deltaMode ? 20 : 1;
+  // ctrlKey が付くのは、トラックパッドのピンチ（または Ctrl＋ホイール）。このときだけ拡大・縮小する
+  if (e.ctrlKey) { const m = ptr(e); zoomAt(Math.exp(-e.deltaY * k * 0.01), m.x, m.y); return; }
+  // スクロールは移動。画像を見失わないように、端が少しは画面に残る所で止める
+  const o = S.out, s = view.s, keep = 80;
+  const lim = (v, d, a, len, size) => Math.max(Math.min(v, keep - (a + len) * s), Math.min(Math.max(v, size - keep - a * s), v - d));
+  view.x = lim(view.x, e.deltaX * k, o.x, o.w, stage.clientWidth);
+  view.y = lim(view.y, e.deltaY * k, o.y, o.h, stage.clientHeight);
+  S.fresh = false;
+  draw();
 }, { passive: false });
 cv.onpointerdown = (e) => {
   if (!S?.p || e.button) return;
