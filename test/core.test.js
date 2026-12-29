@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeTiff, readTiffMeta } from '../js/tiff.js';
 import { Registrar, cellOf, neighbours, toGray } from '../js/register.js';
-import { composeStrips, encode, reduceStrips, tiffHeader } from '../js/compose.js';
+import { composeStrips, cutOut, encode, reduceStrips, tiffHeader } from '../js/compose.js';
 
 // 再現性のある乱数で作った模様から、重なりのある画像を切り出す
 function scene(w, h) {
@@ -51,6 +51,28 @@ for (const bits of [8, 16]) test(`合成した画素が元の画素と一致し�
   assert.deepEqual([...im.data.subarray(0, S.length)], S);
   assert.ok(im.data.subarray(S.length).every((v) => v === 255));
   assert.ok(Math.abs(readTiffMeta(buf).umpp - 0.755) < 1e-6);
+});
+
+test('トリミングした範囲は全体の同じ場所と一致し、範囲の外は余白になる', async () => {
+  const tiles = [0, 1, 2, 3].map((k) => Uint8Array.from({ length: 100 * 80 }, (_, i) => (i * 7 + k * 53) % 250));
+  const pos = [{ x: 0, y: 0 }, { x: 85, y: 2 }, { x: 1, y: 66 }, { x: 86, y: 68 }];
+  const make = async (out, clip) => {
+    const got = [];
+    for await (const s of composeStrips({ size: { w: 100, h: 80 }, pos, channels: 1, bits: 8, out, clip, band: 10, bg: 255, white: 255, getTile: async (i) => tiles[i] })) got.push(...s);
+    return got;
+  };
+  const all = { x: 0, y: 0, w: 186, h: 148 }, clip = { x: 60, y: 31, w: 70, h: 80 }, out = { x: 50, y: 31, w: 90, h: 100 };
+  const whole = await make(all), part = await make(out, clip);
+  assert.equal(part.length, out.w * out.h);
+  for (let y = 0; y < out.h; y++) for (let x = 0; x < out.w; x++) {
+    const X = x + out.x, Y = y + out.y, inside = X >= clip.x && X < clip.x + clip.w && Y < clip.y + clip.h;
+    assert.equal(part[y * out.w + x], inside ? whole[Y * all.w + X] : 255);
+  }
+});
+
+test('画像の一部だけを取り出す', () => {
+  const im = { width: 4, channels: 1, data: Uint8Array.from({ length: 12 }, (_, i) => i) };
+  assert.deepEqual([...cutOut(im, { x: 1, y: 1, w: 2, h: 2 })], [5, 6, 9, 10]);
 });
 
 test('BigTIFF のヘッダを読み戻せる', async () => {

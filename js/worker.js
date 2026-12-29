@@ -1,6 +1,6 @@
-import { decodeTiff, readTiffMeta } from './tiff.js?v=47ce6198';
-import { Registrar, toGray } from './register.js?v=47ce6198';
-import { composeStrips, encode, reduceStrips } from './compose.js?v=47ce6198';
+import { decodeTiff, readTiffMeta } from './tiff.js?v=1c37d6a0';
+import { Registrar, toGray } from './register.js?v=1c37d6a0';
+import { composeStrips, cutOut, encode, reduceStrips } from './compose.js?v=1c37d6a0';
 
 let reg = null;
 const acks = new Map();
@@ -89,12 +89,13 @@ const handlers = {
     }
     return [{ ...reg.align(cells, steps, prog), score }, []];
   },
-  // 何枚かを実際に圧縮して、保存後の1画素あたりのバイト数を見積もる
-  async estimate({ files, format, shrink: f, quality, win }) {
+  // 何枚かを実際に圧縮して、保存後の1画素あたりのバイト数を見積もる。rects は各画像のうち使う範囲（トリミング時）
+  async estimate({ files, rects, format, shrink: f, quality, win }) {
     let bytes = 0, px = 0;
-    for (const file of files) {
-      const im = await decode(file);
-      const { info, strips } = output((async function* () { yield im.data; })(), im.width, im.height, { channels: im.channels, bits: im.bits, win, umpp: null }, format, f, quality);
+    for (const [i, file] of files.entries()) {
+      const im = await decode(file), r = rects?.[i] || { x: 0, y: 0, w: im.width, h: im.height };
+      const data = rects ? cutOut(im, r) : im.data;
+      const { info, strips } = output((async function* () { yield data; })(), r.w, r.h, { channels: im.channels, bits: im.bits, win, umpp: null }, format, f, quality);
       await encode(format, info, strips, async (u) => { bytes += u.length; });
       px += info.w * info.h;
     }

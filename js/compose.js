@@ -1,26 +1,30 @@
 // 原寸での合成と書き出し。合成は1画素を1画素として写す。縮小と JPEG は、保存時に選んだときだけ使う。
-import { encodeJpeg } from './jpeg.js?v=47ce6198';
+import { encodeJpeg } from './jpeg.js?v=1c37d6a0';
 
 /**
  * 上から帯状に合成して渡す（全体を一度にメモリへ載せない）。
- * o: { size:{w,h}, pos, channels, bits, out:{x,y,w,h}, band, bg, white, overlay, getTile(i), dropTile(i) }
+ * o: { size:{w,h}, pos, channels, bits, out:{x,y,w,h}, clip, band, bg, white, overlay, getTile(i) }
+ * clip は画像を写す範囲（トリミング）。out のうち clip の外は余白の色になる。省くと out と同じ
  */
 export async function* composeStrips(o, stripRows = 64) {
-  const { size: { w: TW, h: TH }, pos, channels: ch, out, band } = o;
+  const { size: { w: TW, h: TH }, pos, channels: ch, out, band, clip = out } = o;
+  const L = Math.max(out.x, clip.x), R = Math.min(out.x + out.w, clip.x + clip.w), U = Math.max(out.y, clip.y), D = Math.min(out.y + out.h, clip.y + clip.h);
   const Arr = o.bits === 16 ? Uint16Array : Uint8Array;
   const held = new Map();
   for (let y0 = 0; y0 < out.h; y0 += stripRows) {
     const rows = Math.min(stripRows, out.h - y0), buf = new Arr(out.w * rows * ch).fill(o.bg);
     const top = y0 + out.y, bot = top + rows, act = [];
     for (let i = 0; i < pos.length; i++) {
-      if (pos[i].y < bot && pos[i].y + TH > top) { if (!held.has(i)) held.set(i, await o.getTile(i)); act.push(i); }
+      if (pos[i].y < Math.min(bot, D) && pos[i].y + TH > Math.max(top, U) && pos[i].x < R && pos[i].x + TW > L) { if (!held.has(i)) held.set(i, await o.getTile(i)); act.push(i); }
       else if (held.has(i)) held.delete(i);
     }
     for (let r = 0; r < rows; r++) {
-      const Y = top + r, line = act.filter((i) => pos[i].y <= Y && Y < pos[i].y + TH);
+      const Y = top + r;
+      if (Y < U || Y >= D) continue;
+      const line = act.filter((i) => pos[i].y <= Y && Y < pos[i].y + TH);
       if (!line.length) continue;
       const cuts = new Set();
-      for (const i of line) { cuts.add(clamp(pos[i].x, out.x, out.x + out.w)); cuts.add(clamp(pos[i].x + TW, out.x, out.x + out.w)); }
+      for (const i of line) { cuts.add(clamp(pos[i].x, L, R)); cuts.add(clamp(pos[i].x + TW, L, R)); }
       const xs = [...cuts].sort((a, b) => a - b);
       for (let s = 0; s + 1 < xs.length; s++) {
         const a = xs[s], b = xs[s + 1], cov = line.filter((i) => pos[i].x <= a && b <= pos[i].x + TW);
@@ -35,6 +39,13 @@ export async function* composeStrips(o, stripRows = 64) {
     if (o.overlay) stamp(buf, o, top, rows, ch);
     yield buf;
   }
+}
+
+/** 画像 im から r の範囲の画素だけを取り出す */
+export function cutOut({ width: w, channels: ch, data }, r) {
+  const out = new data.constructor(r.w * r.h * ch);
+  for (let y = 0; y < r.h; y++) { const p = ((r.y + y) * w + r.x) * ch; out.set(data.subarray(p, p + r.w * ch), y * r.w * ch); }
+  return out;
 }
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));

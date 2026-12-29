@@ -1,5 +1,5 @@
-import { cellOf } from './register.js?v=47ce6198';
-import { installZoomPop } from './zoom-pop.js?v=47ce6198';
+import { cellOf } from './register.js?v=1c37d6a0';
+import { installZoomPop } from './zoom-pop.js?v=1c37d6a0';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -8,7 +8,7 @@ const FONT = 'Arial, Helvetica, sans-serif';
 // ---- ワーカー ----
 class Remote {
   constructor() {
-    this.w = new Worker(new URL('./worker.js?v=47ce6198', import.meta.url), { type: 'module' });
+    this.w = new Worker(new URL('./worker.js?v=1c37d6a0', import.meta.url), { type: 'module' });
     this.calls = new Map();
     this.id = 0;
     this.w.onmessage = async ({ data: m }) => {
@@ -40,6 +40,7 @@ const aligner = new Remote();
 
 // ---- 状態 ----
 let groups = [], S = null, token = 0, sel = -1, barPos = null, saving = false;
+const touched = new Set(); // 利用者が自分で決めたバーの寸法。残りは保存する範囲に合わせて決める
 const view = { s: 1, x: 0, y: 0 };
 
 function busy(text, p) {
@@ -111,7 +112,7 @@ const sigOf = (t) => `${t.width}×${t.height}・${t.channels === 3 ? 'カラー'
 
 async function loadGroup(g) {
   const my = ++token, n = g.files.length, res = Array(n).fill(null), bad = [];
-  S = null; sel = -1; barPos = null;
+  S = null; sel = -1; barPos = null; touched.clear();
   $('work').disabled = true; $('empty').hidden = true; $('zoom').hidden = true; $('info').textContent = '';
   hideZoomPop(); warn([]); draw();
   let next = 0, done = 0;
@@ -217,6 +218,7 @@ async function applyLayout(L, my = token, first = false) {
   if (r.score !== null) L.score = r.score;
   Object.assign(st, { layout: L, cells, pos: r.pos, pairs: r.pairs, manual: st.tiles.map(() => ({ x: 0, y: 0 })), fresh: true });
   sel = -1; $('undo').hidden = true;
+  st.crop = null; $('cropOn').checked = false;
   $('rows').value = L.rows; $('cols').value = L.cols;
   if (L.order) {
     $('corner').value = (L.order.bottom ? 'b' : 't') + (L.order.right ? 'r' : 'l');
@@ -272,19 +274,73 @@ function refresh() {
     const t = u ? Math.max(q.y, (u.y + H + q.y) / 2) : q.y, e = d ? Math.min(q.y + H, (q.y + H + d.y) / 2) : q.y + H;
     return { x: a, y: t, w: Math.max(0, b - a), h: Math.max(0, e - t) };
   });
-  layoutBar(); draw();
+  if (S.crop) S.crop = overlap(S.crop, S.box);
+  S.base = cropped() || S.box; // 保存する画像の範囲。バーはこの範囲を基準に置く
+  layoutBar(); showCrop(); draw();
 }
 
+// ---- トリミング ----
+function overlap(a, b) {
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y), w = Math.min(a.x + a.w, b.x + b.w) - x, h = Math.min(a.y + a.h, b.y + b.h) - y;
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
+}
+const cropped = () => ($('cropOn').checked && S.crop) || null;
+
+function showCrop() {
+  const c = S.crop, on = $('cropOn').checked, um = (n) => fmt(n * S.umpp);
+  $('cropBox').hidden = !on;
+  $('cropNew').hidden = !c;
+  $('cropW').value = c ? c.w : ''; $('cropH').value = c ? c.h : '';
+  $('cropHelp').textContent = c
+    ? `${S.umpp ? `実寸 ${um(c.w)} × ${um(c.h)} µm。` : ''}枠の辺や角をドラッグすると大きさが、内側をドラッグすると位置が変わります。画面の移動はスクロールか、枠の外のドラッグです。`
+    : '画像の上をドラッグして、残す範囲を囲んでください。選ぶまでは全体が保存されます。';
+  $('save').textContent = on && c ? '切り取った範囲を保存' : '連結画像を保存';
+}
+
+// 範囲が決まったら、バーの寸法を範囲に合わせ直す
+function commitCrop() {
+  refresh();
+  const c = cropped();
+  if (c && $('place').value === 'free' && S.bar && !overlap(S.bar, c)) { $('place').value = 'out-r'; barPos = null; }
+  defaultBar(); refresh();
+}
+
+function dragCrop(d, q) {
+  const B = S.box, dx = q.x - d.q0.x, dy = q.y - d.q0.y, c = d.c;
+  if (d.hit === 'move') {
+    const x = Math.round(Math.max(B.x, Math.min(B.x + B.w - c.w, c.x + dx))), y = Math.round(Math.max(B.y, Math.min(B.y + B.h - c.h, c.y + dy)));
+    S.crop = { ...c, x, y };
+  } else {
+    const xs = d.hit === 'new' ? [d.q0.x, q.x] : [c.x + (d.hit.includes('w') ? dx : 0), c.x + c.w + (d.hit.includes('e') ? dx : 0)];
+    const ys = d.hit === 'new' ? [d.q0.y, q.y] : [c.y + (d.hit.includes('n') ? dy : 0), c.y + c.h + (d.hit.includes('s') ? dy : 0)];
+    const x = Math.round(Math.min(...xs)), y = Math.round(Math.min(...ys));
+    S.crop = overlap({ x, y, w: Math.round(Math.max(...xs)) - x, h: Math.round(Math.max(...ys)) - y }, B) || (d.hit === 'new' ? null : S.crop);
+  }
+  refresh();
+}
+
+$('cropOn').onchange = commitCrop;
+$('cropNew').onclick = () => { S.crop = null; commitCrop(); };
+for (const id of ['cropW', 'cropH']) $(id).onchange = () => {
+  const B = S.box, c = S.crop || B, v = Math.round(num(id));
+  if (v < 1) { showCrop(); return; }
+  const w = id === 'cropW' ? Math.min(v, B.w) : c.w, h = id === 'cropH' ? Math.min(v, B.h) : c.h;
+  // 中心を保って大きさだけ変える
+  const at = (p, len, size, lo, all) => Math.max(lo, Math.min(lo + all - size, Math.round(p + (len - size) / 2)));
+  S.crop = { x: at(c.x, c.w, w, B.x, B.w), y: at(c.y, c.h, h, B.y, B.h), w, h };
+  commitCrop();
+};
+
 function defaultLength() {
-  const t = S.box.w * S.umpp * 0.12, e = 10 ** Math.floor(Math.log10(t));
+  const t = S.base.w * S.umpp * 0.12, e = 10 ** Math.floor(Math.log10(t));
   const len = [1, 2, 5, 10].map((k) => k * e).reduce((a, b) => (Math.abs(b - t) < Math.abs(a - t) ? b : a));
   $('len').value = Number(len.toPrecision(3));
 }
 function defaultBar() {
-  const m = Math.min(S.box.w, S.box.h);
-  $('font').value = Math.max(12, Math.round(m * 0.02));
-  $('thick').value = Math.max(2, Math.round(m * 0.003));
-  if (S.umpp) defaultLength();
+  const m = Math.min(S.base.w, S.base.h);
+  if (!touched.has('font')) $('font').value = Math.max(12, Math.round(m * 0.02));
+  if (!touched.has('thick')) $('thick').value = Math.max(2, Math.round(m * 0.003));
+  if (S.umpp && !touched.has('len')) defaultLength();
 }
 
 const measure = document.createElement('canvas').getContext('2d');
@@ -296,7 +352,7 @@ function readUmpp() {
 }
 
 function layoutBar() {
-  const B = S.box, len = num('len'), font = num('font'), thick = Math.max(1, Math.round(num('thick')));
+  const B = S.base, len = num('len'), font = num('font'), thick = Math.max(1, Math.round(num('thick')));
   S.umpp = readUmpp();
   S.bar = null;
   S.out = { ...B };
@@ -320,6 +376,9 @@ function layoutBar() {
       S.out = { x: x0, y: y0, w: Math.max(B.x + B.w, x + w + pad) - x0, h: Math.max(B.y + B.h, y + h + pad) - y0 };
     }
   }
+  // 画面に出す全体：トリミング中は、切り取る前の画像も含める
+  const x = Math.min(S.box.x, S.out.x), y = Math.min(S.box.y, S.out.y);
+  S.all = { x, y, w: Math.max(S.box.x + S.box.w, S.out.x + S.out.w) - x, h: Math.max(S.box.y + S.box.h, S.out.y + S.out.h) - y };
   showSize();
 }
 
@@ -332,7 +391,7 @@ const volume = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e7 ? `${M
 
 function showSize() {
   const st = S, o = saveOptions(), w = Math.ceil(st.out.w / o.shrink), h = Math.ceil(st.out.h / o.shrink);
-  const key = $('format').value + o.shrink, bpp = o.format === 'tiff' ? st.ch * (st.bits / 8) : st.bpp.get(key);
+  const c = cropped(), key = $('format').value + o.shrink + (c ? `:${c.x},${c.y},${c.w},${c.h}` : ''), bpp = o.format === 'tiff' ? st.ch * (st.bits / 8) : st.bpp.get(key);
   const vol = bpp == null ? '容量を計算中です。' : bpp === 0 ? '' : `容量は約${volume(bpp * w * h)}。`;
   const notes = [];
   if (o.shrink === 1 && o.format !== 'jpeg') notes.push('元の画像と同じ細かさ・同じ画質で保存します。');
@@ -341,11 +400,19 @@ function showSize() {
   if (o.format === 'jpeg' && st.bits === 16) notes.push('明るさは画面表示と同じ範囲の8bitに直すため、輝度の測定には使えません。');
   if (o.format === 'jpeg' && Math.max(w, h) > 65535) notes.push('JPEGの上限（縦横65,535画素）を超えているので、このままでは保存できません。');
   $('size').textContent = `${fmt(w)} × ${fmt(h)} 画素。${vol}${notes.join('')}`;
-  if (bpp !== undefined || saving) return;
-  // 5枚を実際に圧縮して見積もる。結果は設定ごとに覚えておく（null は計算中、0 は見積もれなかった）
+  if (bpp !== undefined || saving || drag?.kind === 'crop') return;
+  // 保存する範囲にかかる画像から5枚までを実際に圧縮して見積もる。結果は設定ごとに覚えておく（null は計算中、0 は見積もれなかった）
   st.bpp.set(key, null);
-  const n = st.tiles.length, files = [...new Set([0.1, 0.3, 0.5, 0.7, 0.9].map((q) => Math.floor(q * n)))].map((i) => st.tiles[i].file);
-  pool[pool.length - 1].call('estimate', { files, ...o, win: st.win }).catch(() => 0).then((v) => { st.bpp.set(key, v); if (S === st) showSize(); });
+  const use = st.tiles.map((t, i) => {
+    if (!c) return { file: t.file };
+    const r = overlap(st.own[i], c), p = st.p[i];
+    if (!r) return null;
+    const x = Math.floor(r.x - p.x), y = Math.floor(r.y - p.y);
+    return { file: t.file, rect: { x, y, w: Math.min(st.W - x, Math.ceil(r.w)), h: Math.min(st.H - y, Math.ceil(r.h)) } };
+  }).filter(Boolean);
+  const some = [...new Set([0.1, 0.3, 0.5, 0.7, 0.9].map((q) => Math.floor(q * use.length)))].map((i) => use[i]);
+  const files = some.map((u) => u.file), rects = c && some.map((u) => u.rect);
+  pool[pool.length - 1].call('estimate', { files, rects, ...o, win: st.win }).catch(() => 0).then((v) => { st.bpp.set(key, v); if (S === st) showSize(); });
 }
 
 function paintBar(c, b, ox, oy) {
@@ -361,7 +428,7 @@ $('umpp').onchange = () => {
   refresh();
 };
 for (const id of ['barOn', 'len', 'font', 'thick', 'unit', 'color', 'place', 'bg']) {
-  $(id).addEventListener('input', () => { $('barBox').hidden = !$('barOn').checked; refresh(); });
+  $(id).addEventListener('input', () => { touched.add(id); $('barBox').hidden = !$('barOn').checked; refresh(); });
 }
 
 for (const id of ['format', 'shrink']) $(id).addEventListener('input', showSize);
@@ -372,10 +439,10 @@ let raf = 0;
 function draw() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; paint(); }); }
 new ResizeObserver(() => { if (S?.fresh) fitView(); else draw(); }).observe(stage);
 
-const fitScale = () => Math.min((stage.clientWidth - 40) / S.out.w, (stage.clientHeight - 90) / S.out.h);
+const fitScale = () => Math.min((stage.clientWidth - 40) / S.all.w, (stage.clientHeight - 90) / S.all.h);
 function fitView() {
-  if (!S?.out) return;
-  const w = stage.clientWidth, h = stage.clientHeight, o = S.out;
+  if (!S?.all) return;
+  const w = stage.clientWidth, h = stage.clientHeight, o = S.all;
   view.s = fitScale();
   view.x = (w - o.w * view.s) / 2 - o.x * view.s;
   view.y = (h - 40 - o.h * view.s) / 2 - o.y * view.s;
@@ -418,7 +485,7 @@ function paint() {
   cx.setTransform(1, 0, 0, 1, 0, 0);
   cx.clearRect(0, 0, cw, chh);
   if (!S?.p) return;
-  const { W, H } = S, s = view.s * dpr, X = (x) => view.x * dpr + x * s, Y = (y) => view.y * dpr + y * s, o = S.out;
+  const { W, H } = S, s = view.s * dpr, X = (x) => view.x * dpr + x * s, Y = (y) => view.y * dpr + y * s, crop = cropped(), o = crop ? S.box : S.out;
   $('zval').textContent = `${(s * 100).toFixed(s < 0.1 ? 1 : 0)}%`;
   cx.fillStyle = $('bg').value;
   cx.fillRect(X(o.x), Y(o.y), o.w * s, o.h * s);
@@ -440,10 +507,31 @@ function paint() {
     cx.lineWidth = 2 * dpr; cx.strokeStyle = '#c81e6a';
     cx.strokeRect(X(q.x), Y(q.y), W * s, H * s);
   }
-  if (S.bar) {
+  const adjusting = drag?.kind === 'crop' && drag.moved;
+  if (crop) {
+    const ring = (a, b, color) => { // a のうち b の外側だけを塗る
+      cx.beginPath(); cx.fillStyle = color;
+      for (const r of [a, b]) cx.rect(X(r.x), Y(r.y), r.w * s, r.h * s);
+      cx.fill('evenodd');
+    };
+    ring(S.box, crop, 'rgba(40,46,56,.6)');
+    if (!adjusting) ring(S.out, crop, $('bg').value);
+  }
+  if (S.bar && !adjusting) {
     cx.setTransform(s, 0, 0, s, view.x * dpr, view.y * dpr);
     paintBar(cx, S.bar, S.bar.x, S.bar.y);
     cx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  if (crop) {
+    const x = X(crop.x), y = Y(crop.y), w = crop.w * s, h = crop.h * s, k = 4 * dpr;
+    cx.lineWidth = 3 * dpr; cx.strokeStyle = '#fff'; cx.strokeRect(x, y, w, h);
+    cx.lineWidth = 1.5 * dpr; cx.strokeStyle = '#a62b63'; cx.strokeRect(x, y, w, h);
+    cx.fillStyle = '#fff';
+    for (const a of [0, 0.5, 1]) for (const b of [0, 0.5, 1]) {
+      if (a === 0.5 && b === 0.5) continue;
+      cx.fillRect(x + w * a - k, y + h * b - k, 2 * k, 2 * k);
+      cx.strokeRect(x + w * a - k, y + h * b - k, 2 * k, 2 * k);
+    }
   }
 }
 
@@ -472,7 +560,27 @@ let drag = null;
 const ptr = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 const toImage = (m) => ({ x: (m.x - view.x) / view.s, y: (m.y - view.y) / view.s });
 const within = (q, c, k = 0) => q.x >= c.x - k && q.y >= c.y - k && q.x < c.x + c.w + k && q.y < c.y + c.h + k;
-const onBar = (m) => !!S?.bar && !$('work').disabled && within(toImage(m), S.bar, 8 / view.s);
+const EDGE = 7; // 枠の辺をつかめる幅（px）
+// その場所でつかめるもの：'bar'、枠の辺や角（'n' 'se' など）、'new'（範囲をこれから囲む）、'move'（枠の内側）、なし
+function hitAt(m) {
+  if (!S?.p || $('work').disabled) return null;
+  const q = toImage(m), c = cropped();
+  if (S.bar && within(q, S.bar)) return 'bar';
+  if ($('cropOn').checked && !c) return 'new';
+  let inside = false;
+  if (c) {
+    const x0 = view.x + c.x * view.s, x1 = x0 + c.w * view.s, y0 = view.y + c.y * view.s, y1 = y0 + c.h * view.s;
+    if (m.x >= x0 - EDGE && m.x <= x1 + EDGE && m.y >= y0 - EDGE && m.y <= y1 + EDGE) {
+      const near = (v, a, b, lo, hi) => { const d = Math.abs(v - a), e = Math.abs(v - b); return Math.min(d, e) > EDGE ? '' : d < e ? lo : hi; };
+      const edge = near(m.y, y0, y1, 'n', 's') + near(m.x, x0, x1, 'w', 'e');
+      if (edge) return edge;
+      inside = true;
+    }
+  }
+  if (S.bar && within(q, S.bar, 8 / view.s)) return 'bar';
+  return inside && !$('nudge').checked ? 'move' : null;
+}
+const cursorOf = (h) => (!h ? 'grab' : h === 'new' ? 'crosshair' : h === 'bar' || h === 'move' ? 'move' : `${h}-resize`);
 const pick = (q) => S.own.findIndex((c) => within(q, c));
 
 cv.addEventListener('wheel', (e) => {
@@ -482,7 +590,7 @@ cv.addEventListener('wheel', (e) => {
   // ctrlKey が付くのは、トラックパッドのピンチ（または Ctrl＋ホイール）。このときだけ拡大・縮小する
   if (e.ctrlKey) { const m = ptr(e); zoomAt(Math.exp(-e.deltaY * k * 0.01), m.x, m.y); return; }
   // スクロールは移動。画像を見失わないように、端が少しは画面に残る所で止める
-  const o = S.out, s = view.s, keep = 80;
+  const o = S.all, s = view.s, keep = 80;
   const lim = (v, d, a, len, size) => Math.max(Math.min(v, keep - (a + len) * s), Math.min(Math.max(v, size - keep - a * s), v - d));
   view.x = lim(view.x, e.deltaX * k, o.x, o.w, stage.clientWidth);
   view.y = lim(view.y, e.deltaY * k, o.y, o.h, stage.clientHeight);
@@ -491,16 +599,17 @@ cv.addEventListener('wheel', (e) => {
 }, { passive: false });
 cv.onpointerdown = (e) => {
   if (!S?.p || e.button) return;
-  const m = ptr(e), q = toImage(m);
+  const m = ptr(e), q = toImage(m), hit = hitAt(m);
   cv.setPointerCapture(e.pointerId);
-  if (onBar(m)) { drag = { kind: 'bar', m, x: S.bar.x, y: S.bar.y }; return; }
+  if (hit === 'bar') { drag = { kind: 'bar', m, x: S.bar.x, y: S.bar.y }; return; }
+  if (hit) { drag = { kind: 'crop', hit, m, q0: q, c: S.crop }; return; }
   const edit = $('nudge').checked && !$('work').disabled;
   const own = edit && sel >= 0 && within(q, { ...S.p[sel], w: S.W, h: S.H });
   drag = own ? { kind: 'tile', m, q, x: S.manual[sel].x, y: S.manual[sel].y } : { kind: 'pan', m, q: edit ? q : null, x: view.x, y: view.y };
 };
 cv.onpointermove = (e) => {
   const m = ptr(e);
-  if (!drag) { cv.style.cursor = onBar(m) ? 'move' : 'grab'; return; }
+  if (!drag) { cv.style.cursor = cursorOf(hitAt(m)); return; }
   const dx = m.x - drag.m.x, dy = m.y - drag.m.y;
   if (Math.hypot(dx, dy) > 3) drag.moved = true;
   if (!drag.moved) return;
@@ -508,7 +617,8 @@ cv.onpointermove = (e) => {
     barPos = { x: drag.x + dx / view.s, y: drag.y + dy / view.s };
     $('place').value = 'free';
     refresh();
-  } else if (drag.kind === 'tile') {
+  } else if (drag.kind === 'crop') dragCrop(drag, toImage(m));
+  else if (drag.kind === 'tile') {
     S.manual[sel] = { x: Math.round(drag.x + dx / view.s), y: Math.round(drag.y + dy / view.s) };
     $('undo').hidden = false;
     refresh();
@@ -516,7 +626,12 @@ cv.onpointermove = (e) => {
 };
 cv.onpointerup = cv.onpointercancel = () => {
   if (drag && !drag.moved && drag.q && S?.p) { sel = pick(drag.q); draw(); }
+  const d = drag;
   drag = null;
+  if (d?.kind === 'crop' && d.moved && S?.p) {
+    if (d.hit === 'new' && S.crop && Math.min(S.crop.w, S.crop.h) < 8) S.crop = null; // 手ぶれで囲んだだけの小さな範囲は無かったことにする
+    commitCrop();
+  }
 };
 $('grid').onchange = draw;
 $('nudge').onchange = () => { sel = -1; $('nudgeHelp').hidden = !$('nudge').checked; draw(); };
@@ -538,7 +653,7 @@ let pin = null; // カーソルを止めた場所：表示の中の位置 m と�
 const hideZoomPop = installZoomPop({
   area: cv,
   avoid: [$('zoom'), $('busy')],
-  allowed: (x, y) => !!S?.p && !drag && !onBar(ptr({ clientX: x, clientY: y })),
+  allowed: (x, y) => !!S?.p && !drag && [null, 'new', 'move'].includes(hitAt(ptr({ clientX: x, clientY: y }))),
   get: () => {
     const [lo, hi] = zoomRange(), v = view.s * (devicePixelRatio || 1) * 100;
     return { t: Math.log(view.s / lo) / Math.log(hi / lo), label: `${v.toFixed(v < 10 ? 1 : 0)}%` };
@@ -566,7 +681,7 @@ function barMask(b) {
 
 $('save').onclick = async () => {
   const st = S, { format, quality, shrink } = saveOptions(), ext = { tiff: '.tif', png: '.png', jpeg: '.jpg' }[format], mime = `image/${format}`;
-  const name = `${st.name}_stitched${shrink > 1 ? `_1-${shrink}` : ''}${ext}`;
+  const name = `${st.name}_stitched${cropped() ? '_crop' : ''}${shrink > 1 ? `_1-${shrink}` : ''}${ext}`;
   let sink = null, parts = [];
   if (window.showSaveFilePicker) {
     try {
@@ -584,7 +699,7 @@ $('save').onclick = async () => {
   warn([]); busy('保存しています', 0);
   try {
     const job = {
-      size: { w: st.W, h: st.H }, pos: st.p, channels: st.ch, bits: st.bits, out: st.out, band: num('band'),
+      size: { w: st.W, h: st.H }, pos: st.p, channels: st.ch, bits: st.bits, out: st.out, clip: st.base, band: num('band'),
       bg: $('bg').value === 'white' ? st.white : 0, white: st.white, umpp: st.umpp, win: st.win, shrink, quality, overlay: st.bar && barMask(st.bar),
     };
     await w.call('save', { files: st.tiles.map((t) => t.file), format, job }, {
