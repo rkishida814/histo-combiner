@@ -42,14 +42,30 @@ button.primary:hover:not(:disabled) { background:#8a1f50; }
 #zoom { right:14px; bottom:14px; }
 #zval { min-width:4.5em; text-align:center; font-variant-numeric:tabular-nums; }
 #busy { left:50%; top:16px; transform:translateX(-50%); padding:10px 14px; white-space:nowrap; }
-/* 虫眼鏡：開いた幅は js/zoom-pop.js の OPEN と合わせる */
-.zoom-pop { position:fixed; z-index:60; display:flex; align-items:center; height:28px; border:1px solid var(--line); border-radius:14px; background:#fff; color:#1f2937; opacity:.92; box-shadow:0 1px 5px #0006; user-select:none; touch-action:none; }
-.zoom-pop.left { flex-direction:row-reverse; }
-.zoom-pop.open { opacity:1; }
-.zp-icon { width:26px; height:26px; display:inline-flex; align-items:center; justify-content:center; flex:none; }
+/* カーソルを止めたときのアイコン：閉じた大きさは js/rest-pop.js の ICON と合わせる */
+.rest-pop { position:fixed; z-index:60; display:flex; align-items:center; min-width:28px; min-height:28px; border:1px solid var(--line); border-radius:14px; background:#fff; color:#1f2937; opacity:.92; box-shadow:0 1px 5px #0006; user-select:none; touch-action:none; }
+.rest-pop.left { flex-direction:row-reverse; }
+.rest-pop.open { opacity:1; }
+.rest-pop.off { visibility:hidden; }
+.rp-icon { width:26px; height:26px; display:inline-flex; align-items:center; justify-content:center; flex:none; }
+.rp-items { display:none; }
+.rest-pop.icons.open .rp-icon, .rest-pop.list.open .rp-icon { display:none; }
+.rest-pop.open .rp-items { display:flex; flex-direction:column; }
+.rest-pop.icons.up .rp-items { flex-direction:column-reverse; }
+.rp-items button { border:0; background:none; min-height:0; }
+.rest-pop.icons button { position:relative; width:26px; height:32px; padding:0; display:flex; align-items:center; justify-content:center; border-radius:13px; }
+.rest-pop.icons button:hover { background:var(--accent); color:#fff; }
+.rest-pop.icons button:hover::after { content:attr(data-tip); position:absolute; right:34px; top:3px; padding:2px 8px; border-radius:5px; background:#1f2937; color:#fff; font-size:12.5px; white-space:nowrap; pointer-events:none; }
+.rest-pop.icons.tip-right button:hover::after { right:auto; left:34px; }
+.rest-pop.list.open { border-radius:8px; overflow:hidden; }
+.rest-pop.list .rp-items { min-width:190px; padding-bottom:4px; }
+.rest-pop.list p { margin:0 0 2px; padding:4px 12px; font-size:12.5px; color:var(--sub); border-bottom:1px solid var(--line); white-space:nowrap; }
+.rest-pop.list button { padding:4px 12px; border-radius:0; text-align:left; white-space:nowrap; }
+.rest-pop.list button.on { font-weight:600; }
+.rest-pop.list button:hover { background:var(--accent); color:#fff; }
 .zp-track, .zp-val { display:none; }
-.zoom-pop.open .zp-track { display:block; position:relative; width:130px; height:26px; margin:0 10px; cursor:pointer; flex:none; }
-.zoom-pop.open .zp-val { display:block; width:44px; margin:0 5px; text-align:right; font-size:13px; flex:none; }
+.rest-pop.open .zp-track { display:block; position:relative; width:130px; height:26px; margin:0 10px; cursor:pointer; flex:none; }
+.rest-pop.open .zp-val { display:block; width:44px; margin:0 5px; text-align:right; font-size:13px; flex:none; }
 .zp-line { position:absolute; left:0; right:0; top:11px; height:4px; border-radius:2px; background:#d1d5db; }
 .zp-knob { position:absolute; top:6px; width:14px; height:14px; margin-left:-7px; border-radius:50%; background:var(--accent); }
 @media (max-width:760px) {

@@ -1,5 +1,5 @@
-import { cellOf } from './register.js?v=1c37d6a0';
-import { installZoomPop } from './zoom-pop.js?v=1c37d6a0';
+import { cellOf } from './register.js?v=712542b2';
+import { installRestPop } from './rest-pop.js?v=712542b2';
 
 const $ = (id) => document.getElementById(id);
 const FULL_CACHE = 16; // 原寸のまま持っておく画像の枚数（表示用）
@@ -8,7 +8,7 @@ const FONT = 'Arial, Helvetica, sans-serif';
 // ---- ワーカー ----
 class Remote {
   constructor() {
-    this.w = new Worker(new URL('./worker.js?v=1c37d6a0', import.meta.url), { type: 'module' });
+    this.w = new Worker(new URL('./worker.js?v=712542b2', import.meta.url), { type: 'module' });
     this.calls = new Map();
     this.id = 0;
     this.w.onmessage = async ({ data: m }) => {
@@ -40,6 +40,7 @@ const aligner = new Remote();
 
 // ---- 状態 ----
 let groups = [], S = null, token = 0, sel = -1, barPos = null, saving = false;
+let lastCrop = null; // 前回のトリミング範囲の大きさ { w, h }（画素）。ページを開いているあいだだけ覚える
 const touched = new Set(); // 利用者が自分で決めたバーの寸法。残りは保存する範囲に合わせて決める
 const view = { s: 1, x: 0, y: 0 };
 
@@ -112,9 +113,10 @@ const sigOf = (t) => `${t.width}×${t.height}・${t.channels === 3 ? 'カラー'
 
 async function loadGroup(g) {
   const my = ++token, n = g.files.length, res = Array(n).fill(null), bad = [];
+  if (S) forgetCrop();
   S = null; sel = -1; barPos = null; touched.clear();
   $('work').disabled = true; $('empty').hidden = true; $('zoom').hidden = true; $('info').textContent = '';
-  hideZoomPop(); warn([]); draw();
+  hideRest(); warn([]); draw();
   let next = 0, done = 0;
   busy(`画像を読み込み中 0 / ${n}`, 0);
   await Promise.all(pool.map(async (w) => {
@@ -218,7 +220,7 @@ async function applyLayout(L, my = token, first = false) {
   if (r.score !== null) L.score = r.score;
   Object.assign(st, { layout: L, cells, pos: r.pos, pairs: r.pairs, manual: st.tiles.map(() => ({ x: 0, y: 0 })), fresh: true });
   sel = -1; $('undo').hidden = true;
-  st.crop = null; $('cropOn').checked = false;
+  forgetCrop();
   $('rows').value = L.rows; $('cols').value = L.cols;
   if (L.order) {
     $('corner').value = (L.order.bottom ? 'b' : 't') + (L.order.right ? 'r' : 'l');
@@ -290,6 +292,7 @@ function showCrop() {
   const c = S.crop, on = $('cropOn').checked, um = (n) => fmt(n * S.umpp);
   $('cropBox').hidden = !on;
   $('cropNew').hidden = !c;
+  $('cropLast').hidden = !!c || !lastCrop;
   $('cropW').value = c ? c.w : ''; $('cropH').value = c ? c.h : '';
   $('cropHelp').textContent = c
     ? `${S.umpp ? `実寸 ${um(c.w)} × ${um(c.h)} µm。` : ''}枠の辺や角をドラッグすると大きさが、内側をドラッグすると位置が変わります。画面の移動はスクロールか、枠の外のドラッグです。`
@@ -319,8 +322,35 @@ function dragCrop(d, q) {
   refresh();
 }
 
-$('cropOn').onchange = commitCrop;
-$('cropNew').onclick = () => { S.crop = null; commitCrop(); };
+// トリミングモードをやめ、範囲の大きさだけを覚えておく
+function forgetCrop() {
+  if (S.crop) lastCrop = { w: S.crop.w, h: S.crop.h };
+  S.crop = null;
+  $('cropOn').checked = false;
+}
+function startCrop() {
+  forgetCrop();
+  $('cropOn').checked = true;
+  commitCrop();
+  cv.style.cursor = CROSS;
+}
+function endCrop() {
+  forgetCrop();
+  commitCrop();
+  cv.style.cursor = 'grab';
+}
+// 前回と同じ大きさの範囲を、いま画面に出ている所の中心に置く（画像からはみ出す分は内側へ寄せる）
+function restoreCrop() {
+  const B = S.box, w = Math.min(lastCrop.w, B.w), h = Math.min(lastCrop.h, B.h), m = toImage({ x: stage.clientWidth / 2, y: stage.clientHeight / 2 });
+  const at = (c, size, lo, all) => Math.max(lo, Math.min(lo + all - size, Math.round(c - size / 2)));
+  S.crop = { x: at(m.x, w, B.x, B.w), y: at(m.y, h, B.y, B.h), w, h };
+  $('cropOn').checked = true;
+  commitCrop();
+}
+
+$('cropOn').onchange = () => ($('cropOn').checked ? startCrop() : endCrop());
+$('cropNew').onclick = startCrop;
+$('cropLast').onclick = restoreCrop;
 for (const id of ['cropW', 'cropH']) $(id).onchange = () => {
   const B = S.box, c = S.crop || B, v = Math.round(num(id));
   if (v < 1) { showCrop(); return; }
@@ -580,7 +610,9 @@ function hitAt(m) {
   if (S.bar && within(q, S.bar, 8 / view.s)) return 'bar';
   return inside && !$('nudge').checked ? 'move' : null;
 }
-const cursorOf = (h) => (!h ? 'grab' : h === 'new' ? 'crosshair' : h === 'bar' || h === 'move' ? 'move' : `${h}-resize`);
+// トリミングの範囲を囲むときのカーソル：白で縁取った赤い十字
+const CROSS = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><path d="M16 2v28M2 16h28" stroke="#fff" stroke-width="7" stroke-linecap="round"/><path d="M16 2v28M2 16h28" stroke="#e00018" stroke-width="3.5" stroke-linecap="round"/></svg>')}") 16 16, crosshair`;
+const cursorOf = (h) => (!h ? 'grab' : h === 'new' ? CROSS : h === 'bar' || h === 'move' ? 'move' : `${h}-resize`);
 const pick = (q) => S.own.findIndex((c) => within(q, c));
 
 cv.addEventListener('wheel', (e) => {
@@ -646,28 +678,54 @@ addEventListener('keydown', (e) => {
   refresh();
 });
 
-// ---- 虫眼鏡 ----
+// ---- カーソルを止めたときのアイコン ----
 // バーの左端が全体表示、右端が全体表示の8倍か原寸の200%の大きいほう。同じ長さを動かせば同じ割合だけ変わる
 const zoomRange = () => { const lo = fitScale(); return [lo, Math.max(lo * 8, 2 / (devicePixelRatio || 1))]; };
 let pin = null; // カーソルを止めた場所：表示の中の位置 m と、画像の中の位置 q
-const hideZoomPop = installZoomPop({
+const hideRest = installRestPop({
   area: cv,
   avoid: [$('zoom'), $('busy')],
   allowed: (x, y) => !!S?.p && !drag && [null, 'new', 'move'].includes(hitAt(ptr({ clientX: x, clientY: y }))),
-  get: () => {
-    const [lo, hi] = zoomRange(), v = view.s * (devicePixelRatio || 1) * 100;
-    return { t: Math.log(view.s / lo) / Math.log(hi / lo), label: `${v.toFixed(v < 10 ? 1 : 0)}%` };
+  zoom: {
+    get: () => {
+      const [lo, hi] = zoomRange(), v = view.s * (devicePixelRatio || 1) * 100;
+      return { t: Math.log(view.s / lo) / Math.log(hi / lo), label: `${v.toFixed(v < 10 ? 1 : 0)}%` };
+    },
+    start: (x, y) => { const m = ptr({ clientX: x, clientY: y }); pin = { m, q: toImage(m) }; },
+    set: (t) => {
+      if (!S?.p) return;
+      if (t === 0) { S.fresh = true; fitView(); return; }
+      const [lo, hi] = zoomRange();
+      view.s = lo * (hi / lo) ** t;
+      view.x = pin.m.x - pin.q.x * view.s; view.y = pin.m.y - pin.q.y * view.s;
+      S.fresh = false;
+      draw();
+    },
   },
-  start: (x, y) => { const m = ptr({ clientX: x, clientY: y }); pin = { m, q: toImage(m) }; },
-  set: (t) => {
-    if (!S?.p) return;
-    if (t === 0) { S.fresh = true; fitView(); return; }
-    const [lo, hi] = zoomRange();
-    view.s = lo * (hi / lo) ** t;
-    view.x = pin.m.x - pin.q.x * view.s; view.y = pin.m.y - pin.q.y * view.s;
-    S.fresh = false;
-    draw();
-  },
+  menus: [
+    { // 左下：いま使えるものだけを並べる
+      icon: 'crop', title: 'トリミング', kind: 'icons', left: true, up: false,
+      items: () => {
+        const on = $('cropOn').checked, list = [];
+        if ($('work').disabled) return { list };
+        if (!on) list.push({ icon: 'start', text: 'トリミングを開始', run: startCrop });
+        else list.push({ icon: 'cancel', text: 'トリミングを中止', run: endCrop });
+        if (lastCrop && !cropped()) list.push({ icon: 'last', text: '前回の範囲を置く', run: restoreCrop });
+        return { list };
+      },
+    },
+    { // 左上：選ぶとすぐに保存する
+      icon: 'save', title: '保存', kind: 'list', left: true, up: true,
+      items: () => {
+        if ($('work').disabled) return { list: [] };
+        const f = $('shrink').value;
+        return {
+          head: `${cropped() ? '切り取った範囲' : '全体'}を保存${f > 1 ? `（1/${f}に縮小）` : ''}`,
+          list: [...$('format').options].map((o) => ({ text: o.text, on: o.selected, run: () => { $('format').value = o.value; showSize(); save(); } })),
+        };
+      },
+    },
+  ],
 });
 
 // ---- 保存 ----
@@ -679,10 +737,10 @@ function barMask(b) {
   return { x: b.x, y: b.y, w: b.w, h: b.h, alpha, color: b.color };
 }
 
-$('save').onclick = async () => {
+async function save() {
   const st = S, { format, quality, shrink } = saveOptions(), ext = { tiff: '.tif', png: '.png', jpeg: '.jpg' }[format], mime = `image/${format}`;
   const name = `${st.name}_stitched${cropped() ? '_crop' : ''}${shrink > 1 ? `_1-${shrink}` : ''}${ext}`;
-  let sink = null, parts = [];
+  let sink = null, parts = [], ok = false;
   if (window.showSaveFilePicker) {
     try {
       const h = await showSaveFilePicker({ suggestedName: name, types: [{ description: '画像', accept: { [mime]: [ext] } }] });
@@ -712,6 +770,7 @@ $('save').onclick = async () => {
       a.href = URL.createObjectURL(new Blob(parts, { type: mime })); a.download = name; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     }
+    ok = true;
     busy('保存しました', 1);
     const my = token;
     setTimeout(() => { if (!saving && my === token) busy(''); }, 2500);
@@ -723,4 +782,6 @@ $('save').onclick = async () => {
   w.stop(); parts = [];
   saving = false; $('cancel').hidden = true;
   for (const id of ['work', 'pick', 'group']) $(id).disabled = false;
-};
+  if (ok && S === st && $('cropOn').checked) endCrop();
+}
+$('save').onclick = save;

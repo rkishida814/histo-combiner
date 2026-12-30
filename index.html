@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Histo Combiner：組織画像を縮小せずにつなぐ</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b8326f' d='M1 1h8v8H1z'/%3E%3Cpath fill='%23273a5e' fill-opacity='.85' d='M7 7h8v8H7z'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=1c37d6a0">
+<link rel="stylesheet" href="style.css?v=712542b2">
 </head>
 <body>
 <aside id="side">
@@ -81,6 +81,7 @@
         <label>高さ（画素）<input id="cropH" type="number" min="1"></label>
       </div>
       <button id="cropNew">選び直す</button>
+      <button id="cropLast">前回の範囲を画面の中心に置く</button>
     </div>
   </section>
 
@@ -99,7 +100,7 @@
     <button id="save" class="primary">連結画像を保存</button>
   </section>
   </fieldset>
-  <p class="note" id="ver">版 1c37d6a0</p>
+  <p class="note" id="ver">版 712542b2</p>
 </aside>
 
 <main id="stage">
@@ -111,6 +112,6 @@
   <div id="zoom" hidden><button id="zout" aria-label="縮小">−</button><output id="zval"></output><button id="zin" aria-label="拡大">＋</button><button id="zfit">全体</button><button id="z100">原寸</button></div>
   <div id="busy" role="status" hidden><span id="busyText"></span><progress id="busyBar" max="1"></progress><button id="cancel" hidden>中止</button></div>
 </main>
-<script type="module" src="js/app.js?v=1c37d6a0"></script>
+<script type="module" src="js/app.js?v=712542b2"></script>
 </body>
 </html>
